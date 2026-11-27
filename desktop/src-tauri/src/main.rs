@@ -197,12 +197,24 @@ fn x8_clean_child_env(c: &mut Command) {
 fn open_external(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("拉起外链失败: {e}"))
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let (op, target) = (wide("open"), wide(url));
+        // 2026-11-26：cmd /C start 只看 cmd 进程起没起来，文件没关联程序也会「成功」，
+        // 于是点了 .md 只弹「已保存」却没真打开。ShellExecuteW 返回值 >32 才算真打开。
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL as i32,
+            )
+        };
+        if rc as isize > 32 { Ok(()) }
+        else { Err(format!("系统无法打开（未关联程序？ShellExecute={}）", rc as isize)) }
     }
     #[cfg(target_os = "macos")]
     {
