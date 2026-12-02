@@ -68,6 +68,17 @@ const BACKOFF_MAX_SECS: u64 = 3600;
 /// 但不会永久卡死；manual（点版本号）不受限。
 const AUTO_RELAUNCH_SECS: u64 = 6 * 3600;
 
+// ── 2026-11-27 老8定：自动提醒「错峰 + 一天一次」 ────────────────────────────
+// 诉求：有新版不要全员同时弹框升级（同时下载冲击七牛 CDN 带宽）；每台机器每天
+// 随机错峰几小时提示一次即可，中间连发多版也只升最后一次。
+// 实现分两层：
+//   ① 调度闸门（下方 SCHED 文件）：按自然日只提示一次；首次发现新版的当天开机时
+//      抽一个 0~6h 的随机「提示时刻」，到点才发现新版就立即提示（保证不漏）。
+//      错峰靠随机时刻分散弹框时间；跨天重新抽签。
+//   ② 到期才重新 fetch latest.json（run() 每轮都拉）→ 天然只拿到最后发布的版本。
+// manual（点版本号/托盘检查）完全不受闸门约束，用户主动要升就立刻升。
+const JITTER_MAX_SECS: u64 = 6 * 3600;
+
 /// 升级线程重入闸门：同一时刻只允许一个 worker。
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// 用户点「稍后提醒」后的静默截止时间（unix 秒；0 = 未静默）。
@@ -133,6 +144,99 @@ fn save_snooze(until: i64) {
 #[allow(dead_code)]
 fn snoozed() -> bool {
     SNOOZE_UNTIL.load(Ordering::SeqCst) > now_secs()
+}
+
+// ---------------------------------------------------------------------------
+// 自动提醒错峰闸门（2026-11-27 老8定）
+// ---------------------------------------------------------------------------
+
+/// 北京时间（UTC+8）自然日序号。只用于「一天一次」的日期边界，不引 chrono。
+fn day_key() -> i64 {
+    (now_secs() + 8 * 3600).div_euclid(86400)
+}
+
+fn sched_file() -> Option<std::path::PathBuf> {
+    let pd = crate::programdata_dir().ok()?;
+    // 放 BangXin 根、不放 updates/ —— sweep_updates 只扫 updates/，不会误清。
+    Some(pd.join("BangXin").join("update-sched.txt"))
+}
+
+#[derive(Clone, Copy)]
+struct Sched {
+    day: i64,
+    at: i64,
+    done: bool,
+}
+
+fn load_sched() -> Sched {
+    let fallback = Sched { day: 0, at: 0, done: false };
+    let Some(p) = sched_file() else { return fallback };
+    let Ok(txt) = std::fs::read_to_string(&p) else { return fallback };
+    let mut s = fallback;
+    for line in txt.lines() {
+        let mut it = line.splitn(2, '=');
+        let k = it.next().unwrap_or("");
+        let v = it.next().unwrap_or("").trim();
+        match k {
+            "day" => s.day = v.parse().unwrap_or(0),
+            "at" => s.at = v.parse().unwrap_or(0),
+            "done" => s.done = v == "1",
+            _ => {}
+        }
+    }
+    s
+}
+
+fn save_sched(s: &Sched) {
+    let Some(p) = sched_file() else { return };
+    if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
+    let txt = format!("day={}\nat={}\ndone={}\n", s.day, s.at, if s.done { 1 } else { 0 });
+    let _ = std::fs::write(&p, txt);
+}
+
+/// 自动通道错峰闸门：true = 已到本机今日提示时刻，允许继续检查；false = 本次跳过。
+/// · 每个自然日首次调用抽签：随机 0~6h 延迟，当天固定、跨天重抽 → 分散弹框时间。
+/// · 当天提示过一次后 done=1 挡住后续 60s 复查；manual（点版本号）不调本函数。
+fn auto_gate_ready() -> bool {
+    // 🔴 fail-open：状态文件不可读/不可写（ProgramData 环境变量缺失等）时宁可多提醒，
+    // 绝不能让闸门把自动提醒永久挡死（漏升级比多问一次严重得多）。
+    // load_sched 在路径解析失败时返回 day=0，若不拦会出现「每次抽签都写不进去 → 永不提示」。
+    if sched_file().is_none() {
+        return true;
+    }
+    let today = day_key();
+    let mut s = load_sched();
+    if s.day != today {
+        let mut buf = [0u8; 4];
+        let jitter = if getrandom::fill(&mut buf).is_ok() {
+            (u32::from_le_bytes(buf) as u64 % JITTER_MAX_SECS) as i64
+        } else {
+            3 * 3600 // 拿不到系统熵退回中位 3h，保证仍错峰
+        };
+        s = Sched { day: today, at: now_secs() + jitter, done: false };
+        save_sched(&s);
+        // 回读校验：写失败（权限/磁盘）时不能让「每次都抽签返回 false」把当天提醒全挡掉。
+        if load_sched().day != today {
+            upd_log("[updater] 错峰状态落盘失败 → 放行本次检查（fail-open）");
+            return true;
+        }
+        upd_log(&format!(
+            "[updater] 今日错峰抽签：{} 秒后（约 {} 小时）才提示，一天最多一次",
+            jitter, jitter / 3600
+        ));
+        return false;
+    }
+    if s.done || now_secs() < s.at {
+        return false;
+    }
+    true
+}
+
+/// 自动通道已弹过提示（含点「否」）——当天不再提醒。manual 不调。
+fn mark_auto_prompted() {
+    let mut s = load_sched();
+    s.done = true;
+    save_sched(&s);
 }
 
 // ---------------------------------------------------------------------------
@@ -269,6 +373,15 @@ fn run(app: &tauri::AppHandle, why: &str) -> Result<String, String> {
     let cur = app.package_info().version.to_string();
     let manual = why == "manual";
 
+    // ── 0. 自动通道错峰闸门（2026-11-27 老8定）──────────────────────────────
+    // manual（点版本号/托盘检查）不受限，用户主动要升就立刻检查。
+    // 自动通道：未到今日随机提示时刻 / 今天已提示过 → 连 latest.json 都不拉，直接返回。
+    // 🔴 必须在 fetch 之前拦：既省请求，也保证「到点才拉」→ 中间连发多版只拿到最后一版。
+    if !manual && !auto_gate_ready() {
+        upd_float_hide(app.clone());
+        return Ok("自动通道错峰待命（今天已提示或未到随机提示时刻）；点版本号可立即检查".into());
+    }
+
     // ── 1. 检查 ────────────────────────────────────────────────────────────
     // 2026-10-26 简化：自动通道也会真下载、真拉起安装向导，所以浮窗照常显示。
     let mut beat = Beat::new();
@@ -338,11 +451,16 @@ fn run(app: &tauri::AppHandle, why: &str) -> Result<String, String> {
     // 只有用户点「是」才下载。点「否」两条通道都写 marker = 6 小时内自动复查不再骚扰；
     // marker 只挡自动通道（见上方 `if !manual && marker.exists()`），所以用户随时点版本号
     // 仍然会立刻再问一次，不会「点了不提示」。
+    // 自动通道：真要弹框了才记「今天已提示」（含点否）——今天不再打扰；
+    // 「已是最新」在上面的 cmp_ver 分支直接 return，不消耗当日额度。
+    if !manual {
+        mark_auto_prompted();
+    }
     upd_log(&format!("[updater] 弹原生确认框（{cur} → {ver}，来源 {why}）"));
     if !crate::upd_ui::confirm_new_version(&ver, &cur) {
         let _ = std::fs::write(&marker, now_secs().to_string());
         upd_float_hide(app.clone());
-        upd_log("[updater] 用户选择「稍后」→ 自动复查 6 小时内不再提醒（点版本号仍会立刻问）");
+        upd_log("[updater] 用户选择「稍后」→ 今天不再提醒（点版本号仍会立刻问）");
         return Ok(format!("发现 {ver}，用户选择稍后提醒"));
     }
     upd_log("[updater] 用户点「是」→ 开始下载安装包");

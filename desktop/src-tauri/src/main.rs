@@ -2600,7 +2600,9 @@ fn downloads_dir() -> std::path::PathBuf {
 // 口径（老8 定）：默认保留 10 天、可改、最少 1 天，客户端自动清理（启动 3 分钟后首跑，之后每 6 小时）。
 // 范围硬约束：只清 `下载/downfiles` 的**直接子文件** —— 不递归、不删目录，绝不碰下载目录根
 //（那是用户自己的下载，删了就是事故）。
-const RETENTION_DEFAULT_DAYS: u32 = 10;
+// 2026-12-02 老8 要求：默认保留天数 10 → 3（A+B）。刚收的图默认 3 天后才自动清，
+// 近期文件不至于默认就「清不掉」。手动点「文件清理」不受此限制（见下方 clean）。
+const RETENTION_DEFAULT_DAYS: u32 = 3;
 const RETENTION_MIN_DAYS: u32 = 1;
 const RETENTION_MAX_DAYS: u32 = 365;
 
@@ -2656,7 +2658,10 @@ fn auto_saved_dir() -> std::path::PathBuf {
 /// 返回 (剩余文件数, 剩余字节, 本次删除数)。任何一步失败都静默跳过，绝不因清理失败影响启动。
 fn scan_auto_saved(purge_days: Option<u32>) -> (usize, u64, usize) {
     let dir = auto_saved_dir();
-    let cutoff = purge_days.and_then(|d| {
+    // days==0 ⇒ 全清（删所有直接子文件，不判断 modified）；
+    // days>0 ⇒ 只删「超过 N 天未使用（按 modified）」的文件；None ⇒ 仅统计不删。
+    let all = purge_days == Some(0);
+    let cutoff = purge_days.filter(|d| *d > 0).and_then(|d| {
         std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
             clamp_days(d as u64) as u64 * 86_400,
         ))
@@ -2680,13 +2685,20 @@ fn scan_auto_saved(purge_days: Option<u32>) -> (usize, u64, usize) {
         }
         count += 1;
         bytes += md.len();
-        let Some(cut) = cutoff else { continue };
+        if !all && !cutoff.is_some() {
+            continue;
+        }
         // 只删「当前保存目录」下的直接子文件 —— 不递归、不碰下载目录根、也不碰目录之外
         if !in_dir_child(&p, &dir) {
             continue;
         }
-        let mt = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if mt < cut && std::fs::remove_file(&p).is_ok() {
+        // 全清：不判断 modified，直接删；按 N 天：只有 modified 超期才删。
+        let stale = all || {
+            let Some(cut) = cutoff else { continue };
+            let mt = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            mt < cut
+        };
+        if stale && std::fs::remove_file(&p).is_ok() {
             removed += 1;
             count -= 1;
             bytes = bytes.saturating_sub(md.len());
@@ -2731,12 +2743,16 @@ fn file_retention_set(days: u32) -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 fn file_retention_clean(days: Option<u32>) -> Result<serde_json::Value, String> {
-    let d = match days {
+    // 2026-12-02 老8：手动点「文件清理」= 全清（删保存目录下全部聊天文件），不受保留天数限制。
+    // 口径：days==0 → 全清；days>0 → 只删「超过 N 天未使用」；None → 仍按当前保留天数（向后兼容）。
+    let d: u32 = match days {
+        Some(0) => 0,
         Some(x) => retention_days_save(x),
         None => retention_days_load(),
     };
     let (_, _, removed) = scan_auto_saved(Some(d));
-    si_log(&format!("[retention] manual clean keep {d}d, removed {removed}"));
+    let label: String = if d == 0 { "ALL".to_string() } else { d.to_string() };
+    si_log(&format!("[retention] manual clean keep {}d, removed {}", label, removed));
     Ok(retention_state_json(serde_json::json!({ "removed": removed })))
 }
 
@@ -3813,7 +3829,7 @@ fn b64_encode(data: &[u8]) -> String {
 /// 2026-10-23 起用进程内 reqwest（不再 spawn 系统 curl）；S1 仍生效：只有 SAFE_OPEN_EXT
 /// 内的查看型文件才自动打开，可执行/脚本类只落盘。
 #[tauri::command]
-async fn download_file(app: tauri::AppHandle, url: String, token: String, name: String, open: Option<bool>, key: Option<String>) -> Result<String, String> {
+async fn download_file(app: tauri::AppHandle, url: String, token: String, name: String, open: Option<bool>, key: Option<String>, subdir: Option<String>) -> Result<String, String> {
     // 2026-10-24 稳定性修复（AppHangB1）：原为同步命令，reqwest blocking 下载 + 写盘全跑在主线程，
     // 大文件/慢网时整窗冻结（表现为「没反应、关不掉、移不动」）。改 async + spawn_blocking：
     // 阻塞 IO 移出主线程，await 期间 UI 正常响应；.part → rename 原子落盘逻辑不变。
@@ -3826,16 +3842,18 @@ async fn download_file(app: tauri::AppHandle, url: String, token: String, name: 
     if !url.starts_with("https://") && !local_http {
         return Err("无效地址".into());
     }
-    let downloads = downloads_dir();
-    if downloads.as_os_str().is_empty() {
-        return Err("找不到下载目录".into());
+    // 2026-11-27：下载统一走「保存目录」口径 —— subdir='downfiles' 由前端三处下载入口传入，
+    // save_target_dir 内部把它解析成 auto_saved_dir()（用户可指定的保存目录）。
+    // 不传 subdir 时保持旧行为（下载目录根），兼容旧前端/触发「在文件夹中显示」的老链路。
+    let dir = save_target_dir(subdir.as_deref());
+    if dir.as_os_str().is_empty() {
+        return Err("找不到保存目录".into());
     }
-    std::fs::create_dir_all(&downloads)
-        .map_err(|e| format!("文件下载失败（无法创建下载目录：{}）", e))?;
-    // 文件名消毒后再拼路径：dest 一定落在 downloads 下，且用平台原生分隔符
-    // （旧写法 `format!("{}/{}")` 在 Windows 上产生混合分隔符，explorer /select, 认不出来）
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("文件下载失败（无法创建保存目录：{}）", e))?;
+    // 文件名消毒后再拼路径；用平台原生分隔符（explorer /select 认得出）
     let safe = sanitize_filename(&name);
-    let dest = downloads.join(&safe);
+    let dest = dir.join(&safe);
 
     // 2026-10-23 重构：**弃用系统 curl，改为进程内 blocking HTTP 下载**。
     // 原因（老8 真机报错）：`curl: (6) getaddrinfo() thread failed to start`
@@ -3862,9 +3880,9 @@ async fn download_file(app: tauri::AppHandle, url: String, token: String, name: 
     // 旧实现直接 File::create(dest)：下到一半失败（断网/超时/进程退出）会在下载目录留半截文件，
     // 用户双击就是坏文件；而且下次同名下载会从中间截断旧文件。rename 同分区是原子操作，
     // 目录里永远只会出现「完整」或「不存在」两种状态。
-    let tmp = downloads.join(format!("{}.{}.part", safe, std::process::id()));
+    let tmp = dir.join(format!("{}.{}.part", safe, std::process::id()));
     let mut f = std::fs::File::create(&tmp)
-        .map_err(|e| format!("文件下载失败（无法写入下载目录：{}）", e))?;
+        .map_err(|e| format!("文件下载失败（无法写入保存目录：{}）", e))?;
     // 2026-11-06：手写分块拷贝替代 std::io::copy —— 边下边 emit 进度，
     // 前端卡片才能显示「接收中 42%」。按 ~200ms 节流，避免 100MB 文件刷出上万条事件。
     let total: u64 = resp.content_length().unwrap_or(0);
@@ -5096,6 +5114,8 @@ fn fde_build_window(
         .build();
         match r {
             Ok(w) => {
+                // 先钉死「不夺焦点」再进入后续 show/set_size：窗口一可见就可能抢焦点
+                fde_float_noactivate(&w);
                 nav_write(&format!(
                     "[pet] fde-float 建成 L{}（transparent={transparent} on_top={on_top} visible={show_after}）",
                     i + 1
@@ -5139,6 +5159,7 @@ fn fde_build_window(
     .build();
     match r {
         Ok(w) => {
+            fde_float_noactivate(&w);
             nav_write("[pet] fde-float L4 最小属性建成 ✓（说明是窗口属性触发，不是 webview 本身）");
             if show_after {
                 let _ = w.show();
@@ -5151,6 +5172,28 @@ fn fde_build_window(
         }
     }
 }
+
+/// 精灵窗口「只显示、不夺焦点」（2026-12-02 老8 报：群里来消息时正在打字的输入框失焦）。
+/// Windows 上 ShowWindow(SW_SHOW) 会激活窗口，Tauri 的 w.show() 走的就是这条；
+/// 给 fde-float 加 WS_EX_NOACTIVATE 后，所有 show() 都不再把主窗 WebView2 的 textarea 焦点抢走。
+/// 与 upd_ui.rs 的 SW_SHOWNOACTIVATE 同口径——那是自建窗口，这里是 Tauri 窗口。
+/// 点精灵唤起主窗仍走 fde_float_click → show_main → set_focus，不受影响。
+#[cfg(target_os = "windows")]
+fn fde_float_noactivate(w: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+    };
+    if let Ok(h) = w.hwnd() {
+        unsafe {
+            let ex = GetWindowLongPtrW(h.0, GWL_EXSTYLE);
+            if (ex as u32 & WS_EX_NOACTIVATE) == 0 {
+                SetWindowLongPtrW(h.0, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE as isize));
+            }
+        }
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn fde_float_noactivate(_w: &tauri::WebviewWindow) {}
 
 fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool, force: bool) {
     use std::sync::atomic::Ordering;
@@ -5181,6 +5224,8 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
         if let Err(e) = app.run_on_main_thread(move || {
             let (x, y) = fde_float_pos(&h_main);
             if let Some(w) = h_main.get_webview_window("fde-float") {
+                // 老进程残留的窗口可能没有 NOACTIVATE 位，每次显示前补一次（幂等）
+                fde_float_noactivate(&w);
                 let _ = w.eval(&js);
                 // 尺寸对不上才改（窗口内容是底部对齐，尺寸错了精灵会悬空/被裁）
                 let need = w
@@ -5211,6 +5256,7 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
         if let Err(e) = app.run_on_main_thread(move || {
             // 排队期间可能已被另一次调用建好：改成原地更新，别再建一遍
             if let Some(w) = h_main.get_webview_window("fde-float") {
+                fde_float_noactivate(&w);
                 let _ = w.eval(&format!(
                     "window.__fdeUpdate && window.__fdeUpdate({n}, {}, {keep})",
                     js_str(&tip_owned)
@@ -5289,9 +5335,17 @@ fn fde_float_show(
     // bump 走**独立的延迟 eval**：常规提醒链路（notify_unread → show_impl）一律不动，
     // 避免影响已上线行为；本地页首次建窗 JS 要几百毫秒才就绪，420ms 后 eval 才落得到。
     bump: Option<bool>,
+    // 2026-11-27 老8：催消息强提醒——对方即使关了邦灵（pet.json enabled=false）也要弹。
+    // force=true 绕过 pet_enabled() 总开关（与托盘「召唤 AI 邦灵」同口径）；默认 false，
+    // 所有既有调用点不传就走原逻辑，行为零变化。bump 仍走下面独立延迟 eval。
+    force: Option<bool>,
 ) -> Result<(), String> {
     let t = tip.unwrap_or_default();
-    fde_float_show_impl(&app, count.unwrap_or(0), &t, silent.unwrap_or(false));
+    if force.unwrap_or(false) {
+        fde_float_show_ex(&app, count.unwrap_or(0), &t, silent.unwrap_or(false), true);
+    } else {
+        fde_float_show_impl(&app, count.unwrap_or(0), &t, silent.unwrap_or(false));
+    }
     if bump.unwrap_or(false) {
         let h = app.clone();
         let tip_eval = js_str(&t);
@@ -5302,6 +5356,8 @@ fn fde_float_show(
             let h2 = h.clone();
             if let Err(e) = h.run_on_main_thread(move || {
                 if let Some(w) = h2.get_webview_window("fde-float") {
+                    // 420ms 后这一发 show 是失焦的另一条路径，同样先钉死 NOACTIVATE
+                    fde_float_noactivate(&w);
                     let _ = w.eval(&js);
                     let _ = w.show();
                 } else {
@@ -7534,6 +7590,10 @@ fn show_main(app: &tauri::AppHandle) {
         if need_reload {
             let _ = w.eval("location.reload()");
         }
+        // 2026-12 双击托盘/邦灵精灵唤起主窗时，让前端自动跳到有未读消息的会话。
+        // 只在「托盘/精灵唤起」路径 eval；手动点任务栏 focus 不触发。
+        // 前端 onMounted 暴露 window.__x8jumpUnread = jumpToUnread。
+        let _ = w.eval("if (window.__x8jumpUnread) window.__x8jumpUnread();");
         let _ = w.set_focus();
     }
     // 回到前台即视为已读：停掉托盘图标闪烁 + tooltip 还原 + 角标图标还原成默认 logo

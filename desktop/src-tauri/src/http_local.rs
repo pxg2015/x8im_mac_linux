@@ -726,8 +726,9 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
         if name.trim().is_empty() {
             return save_http_reply(&mut s, 400, &cors, "{\"ok\":false,\"error\":\"no_name\"}");
         }
-        // ① 收字节 → 临时文件（放在下载目录同盘，rename 到目标路径多为同盘原子操作）
-        let dir = downloads_dir();
+        // ① 收字节 → 临时文件（放保存目录同盘，rename 到目标路径多为同盘原子操作）
+        // 2026-11-27：另存为初始目录 = 用户指定的保存目录（与自动落盘/下载口径统一）
+        let dir = resolve_save_dir().0;
         if let Err(e) = std::fs::create_dir_all(&dir) {
             let body = serde_json::json!({ "ok": false, "error": format!("无法创建目录：{}", e) }).to_string();
             return save_http_reply(&mut s, 500, &cors, &body);

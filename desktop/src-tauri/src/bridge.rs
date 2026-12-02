@@ -121,6 +121,7 @@ pub(crate) fn x8bridge_dispatch(
             sv("name"),
             ob("open"),
             osv("key"),
+            osv("subdir"),
         ))),
         "reveal_file" => bridge_to_json(tauri::async_runtime::block_on(reveal_file(sv("path")))),
         "file_retention_get" => bridge_to_json(file_retention_get()),
@@ -292,6 +293,7 @@ pub(crate) fn x8bridge_dispatch(
             osv("tip"),
             ob("silent"),
             ob("bump"),
+            ob("force"),  // 2026-11-27 催消息强提醒：绕过 pet_enabled 总开关
         )),
         "fde_float_hide" => {
             fde_float_hide(app.clone());
