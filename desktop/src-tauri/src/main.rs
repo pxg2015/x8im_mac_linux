@@ -5195,6 +5195,55 @@ fn fde_float_noactivate(w: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 fn fde_float_noactivate(_w: &tauri::WebviewWindow) {}
 
+/// 精灵窗口 show 的唯一出口：「只显示、不夺键盘焦点」。
+/// Windows：建窗/每次显示前已钉 WS_EX_NOACTIVATE（见 fde_float_noactivate），show() 不激活 → 直接 show。
+/// macOS：🔴 tao 的 set_visible(true) 无条件 makeKeyAndOrderFront（tao-0.37.1
+/// macos/window.rs:666-670 → util/async.rs:213），**每次 show 都把精灵变成 key window、
+/// 抢走正在打字的输入框焦点**（2026-12-03 老8 报 mac 同样打字中断；builder 的
+/// focused(false) 只管首次创建，管不住后续 show）。改走 NSWindow orderFrontRegardless：
+///   · 已可见 → 什么都不做（重复 makeKey 是主害，跳过即根除）
+///   · 不可见 → orderFrontRegardless 照常显示但**不成为 key 窗口**（objc2-app-kit 0.3.2
+///     NSWindow.rs:1111，Cargo 已有该依赖，零新增）
+/// 单击精灵唤起主窗仍走 fde_float_click → show_main → set_focus，不受影响。
+fn fde_float_show_vis(w: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        fde_float_show_nokey(w);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w.show();
+    }
+}
+
+/// macOS 侧实现（调用方见 fde_float_show_vis）。ns_window 拿不到等异常路径回退
+/// w.show()——宁可偶尔抢一次焦点，也不能让精灵消失（显示优先级高于不夺焦）。
+#[cfg(target_os = "macos")]
+fn fde_float_show_nokey(w: &tauri::WebviewWindow) {
+    use objc2_app_kit::NSWindow;
+    if w.is_visible().unwrap_or(false) {
+        return;
+    }
+    match w.ns_window() {
+        Ok(hw) => {
+            let ns = hw as *const NSWindow;
+            if !ns.is_null() {
+                unsafe {
+                    let ns = &*ns;
+                    ns.orderFrontRegardless();
+                }
+                return;
+            }
+            nav_write("[pet] mac ns_window 为空 → 回退 show（可能抢焦点一次）");
+            let _ = w.show();
+        }
+        Err(e) => {
+            nav_write(&format!("[pet] mac 取 ns_window 失败({e}) → 回退 show"));
+            let _ = w.show();
+        }
+    }
+}
+
 fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool, force: bool) {
     use std::sync::atomic::Ordering;
     if !force && !pet_enabled() {
@@ -5241,7 +5290,7 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
                     let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
                 }
                 let _ = w.set_position(tauri::LogicalPosition::new(x, y));
-                let _ = w.show();
+                fde_float_show_vis(&w);
             }
         }) {
             nav_write(&format!("[pet] 投主线程失败（更新已有窗口）: {e}"));
@@ -5263,7 +5312,7 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
                 ));
                 let (x, y) = fde_float_pos(&h_main);
                 let _ = w.set_position(tauri::LogicalPosition::new(x, y));
-                let _ = w.show();
+                fde_float_show_vis(&w);
                 return;
             }
             let (x, y) = fde_float_pos(&h_main);
@@ -5359,7 +5408,8 @@ fn fde_float_show(
                     // 420ms 后这一发 show 是失焦的另一条路径，同样先钉死 NOACTIVATE
                     fde_float_noactivate(&w);
                     let _ = w.eval(&js);
-                    let _ = w.show();
+                    // mac 上这发 show 也走无 key 通道（tao 的 show 在 mac 必 makeKey 抢焦点）
+                    fde_float_show_vis(&w);
                 } else {
                     nav_write("[pet] bump 时窗口不存在");
                 }
