@@ -327,6 +327,7 @@ pub(crate) fn x8bridge_dispatch(
             Ok(json!(null))
         }
         "pet_set_muted" => Ok(json!(pet_set_muted(bv("on", false)))),
+        "pet_set_enabled" => Ok(json!(pet_set_enabled(app.clone(), bv("on", false)))),
         "pet_set_avatar" => Ok(json!(pet_set_avatar(app.clone(), sv("url")))),
         "pet_set_size" => Ok(json!(pet_set_size(app.clone(), sv("size")))),
         "away_notice" => {

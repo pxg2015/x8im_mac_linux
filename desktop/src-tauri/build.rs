@@ -107,6 +107,7 @@ fn main() {
             "pet_drag_begin",
             "pet_pos_save",
             "pet_set_muted",
+            "pet_set_enabled",
             "pet_set_avatar",
             "pet_set_size",
             "pet_status",

@@ -4991,7 +4991,26 @@ fn fde_float_close(app: &tauri::AppHandle) {
     }
     FDE_FLOAT_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("fde-float") {
-        let _ = w.hide();
+        // 🔴 2026-12-03：Windows 显示走的是原生 SW_SHOWNOACTIVATE（绕开 tao），
+        // tao 内部的 VISIBLE 位仍停在 false，它的 hide() 会因「无 diff」静默空转 →
+        // 邦灵收不起来（同类坑：7697 主窗显隐兜底）。这里改 Win32 直藏。
+        #[cfg(target_os = "windows")]
+        {
+            match w.hwnd() {
+                Ok(h) => {
+                    if w32_visible(h.0) {
+                        w32_hide(h.0);
+                    }
+                }
+                Err(_) => {
+                    let _ = w.hide();
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = w.hide();
+        }
     }
 }
 
@@ -5067,7 +5086,7 @@ fn fde_build_window(
     for (i, (transparent, shadow, on_top)) in attempts.into_iter().enumerate() {
         let tip_for_load = tip_js.clone();
         let sz_for_load = size_for_load.clone();
-        let r = tauri::WebviewWindowBuilder::new(app, "fde-float", mk_url())
+        let builder = tauri::WebviewWindowBuilder::new(app, "fde-float", mk_url())
         .title("AI 邦灵")
         .additional_browser_args(X8_WEBVIEW_ARGS)
         // 🔴 2026-11-17 真机根因（第三轮）：WebView2 规定「同一个 user data folder 里，
@@ -5110,8 +5129,31 @@ fn fde_build_window(
                     Err(e) => nav_write(&format!("[pet] 注入参数失败: {e}")),
                 }
             }
-        })
-        .build();
+        });
+
+        // 🔴 2026-12-03：建窗刻意用 visible(true)（WebView2 必须可见初始化，见上），
+        // 而 tao 应用 visible 只有 ShowWindow(SW_SHOW) 一条路 → 首次建窗必抢一次前台。
+        // 这里 build 前快照、build 返回立刻把前台与键盘焦点还回去；WebView2 迟到的
+        // SetFocus 再由 w32_guard_focus 异步兜两轮。
+        #[cfg(target_os = "windows")]
+        let (fg0, foc0) = {
+            let f = w32_fg();
+            (f, w32_fg_thread_focus(f))
+        };
+        let r = builder.build();
+        #[cfg(target_os = "windows")]
+        if !fg0.is_null() {
+            if let Ok(w) = &r {
+                if let Ok(h) = w.hwnd() {
+                    // 只在「前台确实被这个新窗口抢走」时还原 —— 若 build 期间用户自己
+                    // 切到了别的窗口，不许多管闲事抢回来。
+                    if w32_fg() as usize == h.0 as usize {
+                        w32_restore_focus(fg0 as usize, foc0 as usize);
+                    }
+                    w32_guard_focus(h.0 as usize, fg0 as usize, foc0 as usize);
+                }
+            }
+        }
         match r {
             Ok(w) => {
                 // 先钉死「不夺焦点」再进入后续 show/set_size：窗口一可见就可能抢焦点
@@ -5122,8 +5164,11 @@ fn fde_build_window(
                 ));
                 if show_after {
                     // 保险：1px 抖一下，强制 WebView2 重算视口（隐藏期建窗偶发 0x0 视口）
-                    let _ = w.set_size(tauri::LogicalSize::new(fw + 1.0, fh));
-                    let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
+                    // 🔴 Windows 走原生 SetWindowPos：tao 的 set_size 会重写 GWL_EXSTYLE
+                    // （抹掉 NOACTIVATE）并在末尾 SW_SHOW 抢一次焦点 —— 建窗当下正好是
+                    // 「用户可能正在别处打字」的时点（消息来的第一发），必须绕开。
+                    pet_set_logical_size(&w, fw + 1.0, fh);
+                    pet_set_logical_size(&w, fw, fh);
                     let _ = w.set_position(tauri::LogicalPosition::new(x, y));
                 }
                 // 🔴 mac：WKWebView 首次布局偶发 0x0 视口（窗口 rect 正常、内容一片空白）。
@@ -5162,7 +5207,8 @@ fn fde_build_window(
             fde_float_noactivate(&w);
             nav_write("[pet] fde-float L4 最小属性建成 ✓（说明是窗口属性触发，不是 webview 本身）");
             if show_after {
-                let _ = w.show();
+                // 2026-12-03：同 L1~L3，显示统一走「不激活」通道
+                fde_float_show_vis(&w);
             }
             Some(w)
         }
@@ -5195,8 +5241,169 @@ fn fde_float_noactivate(w: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 fn fde_float_noactivate(_w: &tauri::WebviewWindow) {}
 
+// ───────── 邦灵「显示不抢焦点」Win32 工具（2026-12-03 老8 报打断打字）─────────
+//
+// 🩸 真因（本机三组对照实测，窗口都带 WS_EX_NOACTIVATE）：
+//   显示方式                    → 前台窗口 / 输入焦点
+//   ShowWindow(SW_SHOWNOACTIVATE) 不变 / 保留 ✓
+//   ShowWindow(SW_SHOW)           **被浮窗抢走 / 丢失** ✗  ← tao 的 w.show() 走这条
+//   ShowWindow(SW_SHOWNORMAL)     被抢走 / 丢失 ✗
+// 即 WS_EX_NOACTIVATE（fde_float_noactivate）挡不住 SW_SHOW 的激活语义，
+// 12-02 加的那道只看 exstyle 的补丁在 1.7.37 上实测无效（老8 装的正是 1.7.37X）。
+// 结论：Windows 上显示必须直调 SW_SHOWNOACTIVATE，不能再经 w.show()。
+
+/// 只显示、不激活（唯一正确显示通道）。
+#[cfg(target_os = "windows")]
+fn w32_show_noactivate(h: *mut std::ffi::c_void) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// 改精灵窗客户区尺寸（逻辑像素），原生 SetWindowPos。
+///
+/// 🔴 2026-12-03（老8 报「Word/SSMS/微信 打字也被抢焦点」，本轮全面复查发现的第二抢焦点源）：
+/// **不能走 tao 的 `set_size()`**。tao 的实现是 `set_window_flags(MAXIMIZED=false)` →
+/// `apply_diff()`，而 apply_diff 里有两处致命动作：
+///   ① `SetWindowLongW(GWL_EXSTYLE, to_window_styles())` —— 用 tao 自己的样式表**覆盖**
+///      GWL_EXSTYLE，把我们钉上去的 `WS_EX_NOACTIVATE` 直接抹掉；
+///   ② 末尾 `if new.contains(VISIBLE) { ShowWindow(SW_SHOW) }` —— tao 在建窗完成后就把
+///      `MARKER_DONT_FOCUS` 删了（tao-0.37.1 window.rs:1419），所以这里必是 SW_SHOW ＝ 激活。
+/// 只要 flags 存在 diff（可见性/置顶/最大化任一变化）就会命中，改一次尺寸就可能抢一次前台＋
+/// 让「不受打扰」失效。尺寸变更因此全程原生：只用 SWP_NOACTIVATE 的 SetWindowPos。
+#[cfg(target_os = "windows")]
+fn w32_set_client_size(h: *mut std::ffi::c_void, fw: f64, fh: f64, scale: f64) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    };
+    unsafe {
+        let mut wr: RECT = std::mem::zeroed();
+        let mut cr: RECT = std::mem::zeroed();
+        if GetWindowRect(h, &mut wr) == 0 || GetClientRect(h, &mut cr) == 0 {
+            return;
+        }
+        // 外框 － 客户区 = 非客户区厚度（本窗 decorations(false) 通常为 0，保留通用）
+        let dw = (wr.right - wr.left) - (cr.right - cr.left);
+        let dh = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+        let sc = if scale > 0.1 { scale } else { 1.0 };
+        let cw = (fw * sc).round() as i32 + dw;
+        let ch = (fh * sc).round() as i32 + dh;
+        let _ = SetWindowPos(
+            h,
+            std::ptr::null_mut(),
+            0,
+            0,
+            cw,
+            ch,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 改精灵窗尺寸的唯一出口（跨平台）：Windows 走原生，其余平台照旧走 tao。
+fn pet_set_logical_size(w: &tauri::WebviewWindow, fw: f64, fh: f64) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(h) = w.hwnd() {
+            let sc = w.scale_factor().unwrap_or(1.0);
+            w32_set_client_size(h.0, fw, fh, sc);
+            return;
+        }
+        let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn w32_fg() -> *mut std::ffi::c_void {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { GetForegroundWindow() }
+}
+
+/// 取前台窗口所属线程的键盘焦点窗口（要还原的正是这个，光还前台不够 ——
+/// WebView2 内部是子窗口持有焦点，前台还原了它也可能还是「没焦点」状态）。
+#[cfg(target_os = "windows")]
+fn w32_fg_thread_focus(fg: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+    if fg.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        if tid == 0 {
+            return std::ptr::null_mut();
+        }
+        let mut gti: GUITHREADINFO = std::mem::zeroed();
+        gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(tid, &mut gti) == 0 {
+            return std::ptr::null_mut();
+        }
+        gti.hwndFocus
+    }
+}
+
+/// 把前台与键盘焦点还给用户（实参为 usize，方便 move 进后台线程）。
+#[cfg(target_os = "windows")]
+fn w32_restore_focus(fg: usize, focus: usize) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
+    };
+    let fg = fg as *mut std::ffi::c_void;
+    let focus = focus as *mut std::ffi::c_void;
+    if fg.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindow(fg) == 0 {
+            return;
+        }
+        SetForegroundWindow(fg);
+        if focus.is_null() || IsWindow(focus) == 0 {
+            return;
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        let cur = GetCurrentThreadId();
+        // SetFocus 只对调用线程自己的窗口生效 → 先挂到前台线程的输入队列
+        let attached = tid != 0 && tid != cur && AttachThreadInput(cur, tid, 1) != 0;
+        SetFocus(focus);
+        if attached {
+            AttachThreadInput(cur, tid, 0);
+        }
+    }
+}
+
+/// 异步复核：只有「前台被换成了浮窗自己」才还原。
+/// 这样用户在这几百毫秒内主动切窗口不会被我们抢回去；覆盖的是
+/// WebView2 首次合成/首次 attach 时自己 SetFocus 的残留（同步还原赶不上那一发）。
+#[cfg(target_os = "windows")]
+fn w32_guard_focus(me: usize, fg: usize, focus: usize) {
+    if fg == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        for ms in [60u64, 180u64, 420u64, 900u64] {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            if w32_fg() as usize == me {
+                w32_restore_focus(fg, focus);
+            }
+        }
+    });
+}
+
 /// 精灵窗口 show 的唯一出口：「只显示、不夺键盘焦点」。
-/// Windows：建窗/每次显示前已钉 WS_EX_NOACTIVATE（见 fde_float_noactivate），show() 不激活 → 直接 show。
+/// Windows：🔴 必须直调 SW_SHOWNOACTIVATE —— tao 的 w.show() 走 ShowWindow(SW_SHOW)，
+/// 实测会抢前台+键盘焦点，WS_EX_NOACTIVATE 拦不住（见上方对照表）。
 /// macOS：🔴 tao 的 set_visible(true) 无条件 makeKeyAndOrderFront（tao-0.37.1
 /// macos/window.rs:666-670 → util/async.rs:213），**每次 show 都把精灵变成 key window、
 /// 抢走正在打字的输入框焦点**（2026-12-03 老8 报 mac 同样打字中断；builder 的
@@ -5210,7 +5417,31 @@ fn fde_float_show_vis(w: &tauri::WebviewWindow) {
     {
         fde_float_show_nokey(w);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let h = match w.hwnd() {
+            Ok(h) => h,
+            Err(e) => {
+                nav_write(&format!("[pet] 取 hwnd 失败({e}) → 回退 show（可能抢焦点一次）"));
+                let _ = w.show();
+                return;
+            }
+        };
+        // 已显示：什么都不做。重复 ShowWindow 才是抢焦点源，多调一次没意义。
+        if w32_visible(h.0) {
+            return;
+        }
+        // 显示前再钉一次 NOACTIVATE：tao 任一 apply_diff 都会覆盖 GWL_EXSTYLE 把它抹掉，
+        // 而我们无法感知中间发生过什么 → 每次进显示通道都重钉（幂等）。
+        fde_float_noactivate(w);
+        let fg = w32_fg();
+        let focus = w32_fg_thread_focus(fg);
+        w32_show_noactivate(h.0);
+        // B 兜底：WebView2 首次可见时可能自己 SetFocus，同步后再异步复核几轮
+        // （90/260 两轮不够：冷启动 + 首帧合成常到 500ms 以后，延长到 1s 内四轮）
+        w32_guard_focus(h.0 as usize, fg as usize, focus as usize);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = w.show();
     }
@@ -5287,7 +5518,8 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
                     })
                     .unwrap_or(false);
                 if need {
-                    let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
+                    // 🔴 不走 tao 的 set_size（会覆盖 GWL_EXSTYLE 抹掉 NOACTIVATE + 末尾 SW_SHOW）
+                    pet_set_logical_size(&w, fw, fh);
                 }
                 let _ = w.set_position(tauri::LogicalPosition::new(x, y));
                 fde_float_show_vis(&w);
@@ -5564,6 +5796,24 @@ fn pet_set_muted(on: bool) -> bool {
     on
 }
 
+/// AI 邦灵 总开关（2026-12-03 老8：rail 底部一键开关）。
+/// false = 有消息也不弹精灵 —— `fde_float_show_ex` 头一句 `!force && !pet_enabled()`
+/// 已经挡住全部常规路径（新消息 / 当前会话来消息 / 登录问候 / 设形象试弹）。
+/// 关掉时顺手收起已经在屏上的精灵。
+/// ⚠️ force=true 的「催促消息」仍会弹：催办是要人立刻看见的事，不吃这个开关。
+#[tauri::command]
+fn pet_set_enabled(app: tauri::AppHandle, on: bool) -> bool {
+    let mut v = pet_cfg_load();
+    v["enabled"] = serde_json::json!(on);
+    pet_cfg_save(&v);
+    if !on {
+        // 先清钉再收：召唤态（PET_PIN=true）下 fde_float_close 头一句就 return，收不起来
+        PET_PIN.store(false, std::sync::atomic::Ordering::SeqCst);
+        fde_float_close(&app);
+    }
+    on
+}
+
 /// 精灵状态（前端首次渲染取静音态用）。
 #[tauri::command]
 fn pet_status() -> serde_json::Value {
@@ -5595,7 +5845,7 @@ fn pet_set_size(app: tauri::AppHandle, size: String) -> String {
     // 精灵窗开着：立刻改窗口尺寸 + 让页面换档（精灵本体缩放），并挪回右下角落点
     if let Some(w) = app.get_webview_window("fde-float") {
         let (fw, fh) = fde_float_wh(&v);
-        let _ = w.set_size(tauri::LogicalSize::new(fw, fh));
+        pet_set_logical_size(&w, fw, fh);
         let js = format!("window.__fdeSize && window.__fdeSize({})", js_str(&v));
         let _ = w.eval(&js);
         // 尺寸变了，旧的记忆落点（窗口左上角）不再贴边 → 重算一次
@@ -5736,7 +5986,9 @@ fn fde_upd_show_impl(
             let _ = w.set_position(tauri::LogicalPosition::new(x, y));
         }
         if !w.is_visible().unwrap_or(false) {
-            let _ = w.show();
+            // 🔴 与 fde-float 同款：用原生不抢焦点通道显示，而非 w.show()（会抢前台）。
+            // 升级进度窗常驻但绝不能抢走用户正在输入的焦点（微信/Word/SSMS 等）。
+            fde_float_show_vis(&w);
         }
         return;
     }
@@ -5773,7 +6025,9 @@ fn fde_upd_show_impl(
     .visible(false)
     .build()
     {
-        let _ = w.show();
+        // 🔴 建窗后显示用不抢焦点通道（w.show() 会走 SW_SHOW 抢前台）。
+        // 建窗本身带 focused(false)，再叠一层原生 noactivate 复核，双保险。
+        fde_float_show_vis(&w);
     }
 }
 
@@ -8639,6 +8893,7 @@ fn main() {
             pet_drag_begin,
             pet_pos_save,
             pet_set_muted,
+            pet_set_enabled,
             pet_set_avatar,
             pet_set_size,
             pet_status,
@@ -9054,6 +9309,24 @@ fn main() {
                         std::thread::sleep(std::time::Duration::from_secs(12));
                         pet_summon(&h);
                         nav_write("[pet] X8_PET_DEMO 自动召唤 #2（重复召唤）");
+                    });
+                }
+                // =3：建窗 → 收起（原生 SW_HIDE）→ 再召唤（走 SW_SHOWNOACTIVATE）。
+                // 专测「隐藏后再显示」这条最容易抢焦点的路径（✕ 收起来消息再弹就是它）。
+                Ok("3") => {
+                    let h = app.handle().clone();
+                    std::thread::spawn(move || {
+                        use std::sync::atomic::Ordering;
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        pet_summon(&h);
+                        nav_write("[pet] DEMO3 #1 建窗/召唤");
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        PET_PIN.store(false, Ordering::SeqCst);
+                        fde_float_close(&h);
+                        nav_write("[pet] DEMO3 已收起");
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        pet_summon(&h);
+                        nav_write("[pet] DEMO3 #2 重新显示（原生 SW_SHOWNOACTIVATE）");
                     });
                 }
                 _ => {}
