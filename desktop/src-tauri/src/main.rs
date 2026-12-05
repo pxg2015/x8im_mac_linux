@@ -4733,6 +4733,61 @@ static FDE_FLOAT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// 老8 2026-11-17 明确：召唤出来的 AI 邦灵 不要自己消失，一直挂着，想关我再关。
 static PET_PIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// ───────── 邦灵浮窗「焦点闸门」全局态（2026-12-04 根治抢光标）─────────
+// 背景：12-03 的 show/set_size 原生化只堵了「主动调 ShowWindow(SW_SHOW)」这一类；
+// 浮窗被激活还可以从 WebView2 首次 attach 的 SetFocus、WM_MOUSEACTIVATE 等路径进来。
+// 根治办法 = 给浮窗顶层 HWND 挂 WndProc subclass，在 WM_ACTIVATE / WM_SETFOCUS
+// 到达的**同一条 UI 线程消息里**同步把前台+焦点还给用户，不靠后台线程轮询采样
+// （旧 w32_guard_focus 两条死穴：60~900ms 采样窗口 + 后台线程 SetForegroundWindow 前台锁）。
+// 全部 Windows only，非 Windows 平台这些静态量不存在、调用点也 #[cfg] 掉。
+#[cfg(target_os = "windows")]
+static PET_FLOAT_ORIG_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static PET_FLOAT_SUBCLASS_HW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 用户原本的前台窗口（消息来之前正在打字的那个程序）。
+#[cfg(target_os = "windows")]
+static PET_FLOAT_USER_FG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 用户原本的键盘焦点窗口（GetGUIThreadInfo.hwndFocus，Word/SSMS 里的输入框）。
+#[cfg(target_os = "windows")]
+static PET_FLOAT_USER_FOCUS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 用户主动点浮窗/托盘召唤时放行本次激活（点它就是为了唤起主窗，不能被还原抢回去）。
+#[cfg(target_os = "windows")]
+static PET_ALLOW_ACTIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 还原过程重入保护：SetForegroundWindow/SetFocus 会再发 WM_ACTIVATE/WM_SETFOCUS。
+#[cfg(target_os = "windows")]
+static PET_RESTORING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 焦点链路诊断打点计数（2026-12-04 长期根治）：每次进程启动只记前 N 条，
+/// 防止 WebView2 反复 SetFocus 把 nav.log 刷爆；真机复现一次足够判定。
+#[cfg(target_os = "windows")]
+static PET_FOCUS_LOG_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 焦点链路限流打点：统一前缀 `[pet][FOCUS]` 便于 grep。
+#[cfg(target_os = "windows")]
+fn pet_focus_log(s: &str) {
+    use std::sync::atomic::Ordering;
+    if PET_FOCUS_LOG_N.fetch_add(1, Ordering::Relaxed) < 160 {
+        nav_write(&format!("[pet][FOCUS] {s}"));
+    }
+}
+
+/// 焦点闸门挂载时刻（ms epoch）：给 WM_SETFOCUS 一个「显示保护期」。
+/// 🔴 2026-12-05 本机实测：托盘召唤后点精灵，只有 `gate msg=7 ... RESTORE`，
+/// 没有 WM_MOUSEACTIVATE、没有 click IPC arrived —— 点击时 WebView2 发的 WM_SETFOCUS
+/// 被闸门还原，输入序列断在焦点层。原「WM_MOUSEACTIVATE 置 allow」方案不成立（该消息压根没到）。
+/// 改为：窗口刚建好 1.5s 内拦 WM_SETFOCUS（覆盖 WebView2 初始化抢打字焦点），
+/// 之后一律放行（用户点击引发的 SetFocus 通过）。WM_ACTIVATE/WA_ACTIVE 仍全程拦。
+#[cfg(target_os = "windows")]
+static PET_FLOAT_SUBCLASS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+fn pet_now_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 // ─────────────────────── AI 邦灵 精灵配置（2026-11-16）───────────────────────
 //
 // 落盘 %LOCALAPPDATA%\BangXin\pet.json（与 file_retention.json 同目录，升级不受影响）：
@@ -5158,6 +5213,18 @@ fn fde_build_window(
             Ok(w) => {
                 // 先钉死「不夺焦点」再进入后续 show/set_size：窗口一可见就可能抢焦点
                 fde_float_noactivate(&w);
+                // 🔴 2026-12-04：visible(true) 建窗本身就会抢一次 + WebView2 首次 attach
+                // 还会迟到 SetFocus。建窗返回后立刻挂闸门，俘获后续所有激活消息。
+                // 注意 fg0/foc0 是 build 之前拍的用户焦点快照（上面 5280 行），此处仍有效。
+                #[cfg(target_os = "windows")]
+                {
+                    pet_float_install_subclass(&w);
+                    if !fg0.is_null() {
+                        use std::sync::atomic::Ordering;
+                        PET_FLOAT_USER_FG.store(fg0 as usize, Ordering::SeqCst);
+                        PET_FLOAT_USER_FOCUS.store(foc0 as usize, Ordering::SeqCst);
+                    }
+                }
                 nav_write(&format!(
                     "[pet] fde-float 建成 L{}（transparent={transparent} on_top={on_top} visible={show_after}）",
                     i + 1
@@ -5240,6 +5307,38 @@ fn fde_float_noactivate(w: &tauri::WebviewWindow) {
 }
 #[cfg(not(target_os = "windows"))]
 fn fde_float_noactivate(_w: &tauri::WebviewWindow) {}
+
+/// 原生改浮窗位置（逻辑像素 → 物理像素），绕开 tao set_position 的 apply_diff。
+/// 🔴 2026-12-05 根因：tao apply_diff 会用自家样式表覆盖 GWL_EXSTYLE（抹 WS_EX_NOACTIVATE）
+/// 并在末尾 `ShowWindow(SW_SHOW)` 激活浮窗；托盘召唤走「窗口已存在」分支必调 set_position，
+/// 紧接着 fde_float_show_vis 因已可见直接 return → 所有保护跳过 → WebView2 输入序列断掉，
+/// 表现为「召唤后点/拖/✕全失效」。这里全程 SWP_NOACTIVATE，不动样式、不激活。
+#[cfg(target_os = "windows")]
+fn w32_set_pos_noactivate(w: &tauri::WebviewWindow, x: f64, y: f64) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    let Ok(h) = w.hwnd() else {
+        return;
+    };
+    let sc = w.scale_factor().unwrap_or(1.0);
+    let sc = if sc > 0.1 { sc } else { 1.0 };
+    unsafe {
+        let _ = SetWindowPos(
+            h.0,
+            std::ptr::null_mut(),
+            (x * sc).round() as i32,
+            (y * sc).round() as i32,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn w32_set_pos_noactivate(w: &tauri::WebviewWindow, x: f64, y: f64) {
+    let _ = w.set_position(tauri::LogicalPosition::new(x, y));
+}
 
 // ───────── 邦灵「显示不抢焦点」Win32 工具（2026-12-03 老8 报打断打字）─────────
 //
@@ -5392,13 +5491,205 @@ fn w32_guard_focus(me: usize, fg: usize, focus: usize) {
         return;
     }
     std::thread::spawn(move || {
-        for ms in [60u64, 180u64, 420u64, 900u64] {
+        for (i, ms) in [60u64, 180u64, 420u64, 900u64].into_iter().enumerate() {
             std::thread::sleep(std::time::Duration::from_millis(ms));
+            // 🔴 长期根治：用户已点浮窗（放行中）→ 兜底轮询不得再抢焦点，
+            // 否则与同步闸门/主窗 set_focus 对冲。与 wndproc 的 allow 判据同源。
+            use std::sync::atomic::Ordering;
+            if PET_ALLOW_ACTIVATE.load(Ordering::SeqCst) {
+                pet_focus_log(&format!("guard#{} SKIP: allow=true", i));
+                continue;
+            }
             if w32_fg() as usize == me {
+                pet_focus_log(&format!("guard#{} RESTORE fg={:#x}", i, fg));
                 w32_restore_focus(fg, focus);
+            } else {
+                pet_focus_log(&format!("guard#{} SKIP: fg not me", i));
             }
         }
     });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 浮窗焦点闸门（2026-12-04 根治版）—— WndProc subclass，同步拦截所有激活路径
+//
+// 为什么需要它（旧方案的三个洞，全在这一层堵死）：
+//   1. w32_guard_focus 是后台线程 60/180/420/900ms 轮询 → 有采样窗口、且
+//      SetForegroundWindow 从后台线程调受 Windows 前台锁限制，可能静默失败。
+//   2. fde_float_show_vis 里 `if w32_visible { return }` → 常驻窗口来消息时
+//      guard 整条不跑，WebView2 迟到的 SetFocus 无人兜底。
+//   3. WebView2 首次 attach / 子窗口 SetFocus / 鼠标点击激活都不走 show 通道。
+// 这三类最终都会发 WM_ACTIVATE 或 WM_SETFOCUS 到浮窗顶层窗口过程；subclass
+// 在**同一条 UI 线程消息里**同步还原，无窗口期、无前台锁、与显示路径无关。
+//
+// 放行：PET_ALLOW_ACTIVATE 由用户主动点浮窗(fde_float_click)置位 —— 点它就是
+// 要唤起主窗，这一次激活不能还原。500ms 后自动清，避免残留标志挡住后续拦截。
+//
+// 挂载：只挂顶层浮窗 HWND（WebView2 子窗口的焦点变化不会上浮 WM_SETFOCUS 到
+// 顶层，故子窗口 SetFocus 由 WM_ACTIVATE 那条覆盖；实测若有残留再补子窗 hook）。
+// 卸载：浮窗全程不 destroy（pet_summon 注释铁律），进程退出由 OS 回收；
+//       若将来改成可 destroy，须在 WM_NCDESTROY 里恢复原过程再 return。
+// ═══════════════════════════════════════════════════════════════════════════
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn pet_float_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, WNDPROC, MA_NOACTIVATE, WA_ACTIVE,
+        WM_ACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETFOCUS,
+    };
+
+    // 浮窗自身的鼠标激活：不激活（返回 MA_NOACTIVATE），但鼠标事件照常下发给
+    // WebView2 → fde_float_click 仍能触发。注意 MA_NOACTIVATE ≠ MA_NOACTIVATEANDEAT。
+    if msg == WM_MOUSEACTIVATE {
+        // 🔴 2026-12-04：用户主动点浮窗的瞬间就放行本次激活。闸门拦截发生在
+        // mousedown 阶段，旧的放行点 fde_float_click 在 mouseup 后的 IPC 才到，
+        // 晚一拍 → 焦点被抢回旧程序 / mouseup 丢失 → 点邦灵唤不起主窗。
+        PET_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
+        pet_focus_log(&format!(
+            "WM_MOUSEACTIVATE hwnd={:#x} -> allow=true, MA_NOACTIVATE", hwnd as usize
+        ));
+        return MA_NOACTIVATE as isize;
+    }
+
+    // 销毁前恢复原过程（防御：万一将来改成可 destroy）。
+    if msg == WM_NCDESTROY {
+        let orig = PET_FLOAT_ORIG_WNDPROC.load(Ordering::SeqCst);
+        if orig != 0 {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                orig,
+            );
+        }
+        PET_FLOAT_ORIG_WNDPROC.store(0, Ordering::SeqCst);
+        PET_FLOAT_SUBCLASS_HW.store(0, Ordering::SeqCst);
+        return CallWindowProcW(
+            std::mem::transmute::<isize, WNDPROC>(orig),
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        );
+    }
+
+    // 激活 / 键盘焦点落到浮窗 → 同步还原给用户。重入保护 + 放行标志双闸门。
+    // 2026-12-04：只拦程序侧主动激活 WA_ACTIVE。WA_CLICKACTIVE 是用户点浮窗引发的，
+    // 属于「要唤起主窗」的主动行为，还原它就会打断点击序列 → 主窗唤不起来。
+    let activating = msg == WM_SETFOCUS
+        || (msg == WM_ACTIVATE && (wparam & 0xffff) as u32 == WA_ACTIVE);
+    if activating {
+        // 🔴 长期根治：浮窗已隐藏时闸门必须失效 —— 隐藏的浮窗本就不该参与焦点仲裁；
+        // 点精灵后 close 是异步 hide，若还让闸门按旧快照还原，就会把刚起来的主窗压回去。
+        let visible = w32_visible(hwnd);
+        let allow = PET_ALLOW_ACTIVATE.load(Ordering::SeqCst);
+        let restoring = PET_RESTORING.load(Ordering::SeqCst);
+        // 🔴 2026-12-05 本机实测根治：WM_SETFOCUS 只在「窗口刚建好 1.5s 内」还原——
+        // 那段是 WebView2 初始化抢打字焦点的高发期，必须拦；之后的 SetFocus 绝大多数是
+        // 用户点精灵引发的正常激活，一律 PASS，否则点击序列断在焦点层（点/拖/✕全废）。
+        // WM_ACTIVATE/WA_ACTIVE 是程序侧主动激活，仍全程还原，防「弹窗抢焦点」不受影响。
+        let in_init_window = PET_FLOAT_SUBCLASS_MS.load(Ordering::SeqCst) != 0
+            && pet_now_ms().saturating_sub(PET_FLOAT_SUBCLASS_MS.load(Ordering::SeqCst)) < 1500;
+        let would_restore = visible && !allow && !restoring
+            && (msg != WM_SETFOCUS || in_init_window);
+        pet_focus_log(&format!(
+            "gate msg={msg} wp={:#x} visible={visible} allow={allow} restoring={restoring} init={in_init_window} -> {}",
+            (wparam & 0xffff) as u32,
+            if would_restore { "RESTORE" } else { "PASS" }
+        ));
+        if would_restore && !PET_RESTORING.swap(true, Ordering::SeqCst) {
+            let fg = PET_FLOAT_USER_FG.load(Ordering::SeqCst);
+            let focus = PET_FLOAT_USER_FOCUS.load(Ordering::SeqCst);
+            if fg != 0 {
+                w32_restore_focus(fg, focus);
+            }
+            PET_RESTORING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let orig = PET_FLOAT_ORIG_WNDPROC.load(Ordering::SeqCst);
+    if orig == 0 {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    } else {
+        CallWindowProcW(
+            std::mem::transmute::<isize, WNDPROC>(orig),
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        )
+    }
+}
+
+/// 给浮窗顶层窗口装 subclass（幂等，hwnd 变了才重装）。必须在主线程调用。
+#[cfg(target_os = "windows")]
+fn pet_float_install_subclass(w: &tauri::WebviewWindow) {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_WNDPROC};
+    let h = match w.hwnd() {
+        Ok(h) => h.0,
+        Err(_) => return,
+    };
+    if PET_FLOAT_SUBCLASS_HW.load(Ordering::SeqCst) == h as usize
+        && PET_FLOAT_ORIG_WNDPROC.load(Ordering::SeqCst) != 0
+    {
+        return;
+    }
+    unsafe {
+        let orig = SetWindowLongPtrW(
+            h,
+            GWLP_WNDPROC,
+            pet_float_wndproc as *const () as usize as isize,
+        );
+        if orig != 0 {
+            PET_FLOAT_ORIG_WNDPROC.store(orig, Ordering::SeqCst);
+            PET_FLOAT_SUBCLASS_HW.store(h as usize, Ordering::SeqCst);
+            // 1.5s 初始化保护期起点（WM_SETFOCUS 在这段才还原，之后放行用户点击）
+            PET_FLOAT_SUBCLASS_MS.store(pet_now_ms(), Ordering::SeqCst);
+            nav_write(&format!("[pet] 焦点闸门 subclass 已挂 hwnd={:#x}", h as usize));
+        } else {
+            nav_write("[pet] 焦点闸门 subclass 挂载失败（原过程为 0）");
+        }
+    }
+}
+
+/// 记录用户当前的前台窗口 + 键盘焦点（必须在浮窗显示/激活之前调）。
+/// fg 已是浮窗自己时不记 —— 那说明焦点早被抢走了，用旧值更好。
+#[cfg(target_os = "windows")]
+fn pet_float_capture_user_focus(me: *mut std::ffi::c_void) {
+    use std::sync::atomic::Ordering;
+    let fg = w32_fg();
+    if fg.is_null() || fg == me {
+        return;
+    }
+    let focus = w32_fg_thread_focus(fg);
+    let old = PET_FLOAT_USER_FG.load(Ordering::SeqCst);
+    PET_FLOAT_USER_FG.store(fg as usize, Ordering::SeqCst);
+    if !focus.is_null() {
+        PET_FLOAT_USER_FOCUS.store(focus as usize, Ordering::SeqCst);
+    }
+    pet_focus_log(&format!(
+        "capture fg={:#x}(old {:#x}) focus={:#x}",
+        fg as usize, old, focus as usize
+    ));
+}
+
+/// 用户主动点浮窗 → 放行这一次激活（点它是要唤起主窗，不能被还原抢回去）。
+/// 不用定时器自动清：500ms 窗口会和「点完立刻来新消息」撞车，把该拦的也放了。
+/// 改由 fde_float_click 在 close 之后显式清 —— 浮窗隐藏后闸门必然恢复生效。
+#[cfg(target_os = "windows")]
+fn pet_allow_activate() {
+    use std::sync::atomic::Ordering;
+    PET_ALLOW_ACTIVATE.store(true, Ordering::SeqCst);
+}
+#[cfg(target_os = "windows")]
+fn pet_disallow_activate() {
+    use std::sync::atomic::Ordering;
+    PET_ALLOW_ACTIVATE.store(false, Ordering::SeqCst);
 }
 
 /// 精灵窗口 show 的唯一出口：「只显示、不夺键盘焦点」。
@@ -5427,18 +5718,28 @@ fn fde_float_show_vis(w: &tauri::WebviewWindow) {
                 return;
             }
         };
-        // 已显示：什么都不做。重复 ShowWindow 才是抢焦点源，多调一次没意义。
+        // 🔴 2026-12-05：已显示也不能直接 return——召唤/更新路径上此前走 tao set_position，
+        // apply_diff 抹掉 WS_EX_NOACTIVATE 并末尾 SW_SHOW 激活浮窗，本函数一短路保护全跳。
+        // 现在位置已改原生（不抹样式），这里仍幂等重钉 NOACTIVATE + 重挂焦点闸门兜底；
+        // 不重拍焦点快照（召唤时 fg 可能就是邦信主窗自己，拍了反而还原错窗口）。
         if w32_visible(h.0) {
+            fde_float_noactivate(w);
+            pet_float_install_subclass(w);
             return;
         }
         // 显示前再钉一次 NOACTIVATE：tao 任一 apply_diff 都会覆盖 GWL_EXSTYLE 把它抹掉，
         // 而我们无法感知中间发生过什么 → 每次进显示通道都重钉（幂等）。
         fde_float_noactivate(w);
+        // 🔴 2026-12-04 根治：装焦点闸门 + 记下「用户原本在哪个窗口打字」。
+        // 必须早于任何 ShowWindow —— 否则捕获到的 fg 就是浮窗自己，还原无意义。
+        pet_float_install_subclass(w);
+        pet_float_capture_user_focus(h.0);
         let fg = w32_fg();
         let focus = w32_fg_thread_focus(fg);
         w32_show_noactivate(h.0);
         // B 兜底：WebView2 首次可见时可能自己 SetFocus，同步后再异步复核几轮
         // （90/260 两轮不够：冷启动 + 首帧合成常到 500ms 以后，延长到 1s 内四轮）
+        // 现在 subclass 是主力（同步、无窗口期），guard 退为第二道保险。
         w32_guard_focus(h.0 as usize, fg as usize, focus as usize);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -5504,7 +5805,13 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
         if let Err(e) = app.run_on_main_thread(move || {
             let (x, y) = fde_float_pos(&h_main);
             if let Some(w) = h_main.get_webview_window("fde-float") {
-                // 老进程残留的窗口可能没有 NOACTIVATE 位，每次显示前补一次（幂等）
+                // 🔴 长期根治：浮窗常驻已可见时，show_vis 会因 w32_visible 提前 return，
+                // 快照永不刷新 → 闸门拿建窗那一刻的旧 fg 还原（抢错窗口）。这里在每次
+                // 来消息更新路径上显式重拍当前用户焦点。capture 自带 fg==me 防护。
+                #[cfg(target_os = "windows")]
+                if let Ok(h) = w.hwnd() {
+                    pet_float_capture_user_focus(h.0);
+                }
                 fde_float_noactivate(&w);
                 let _ = w.eval(&js);
                 // 尺寸对不上才改（窗口内容是底部对齐，尺寸错了精灵会悬空/被裁）
@@ -5521,7 +5828,7 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
                     // 🔴 不走 tao 的 set_size（会覆盖 GWL_EXSTYLE 抹掉 NOACTIVATE + 末尾 SW_SHOW）
                     pet_set_logical_size(&w, fw, fh);
                 }
-                let _ = w.set_position(tauri::LogicalPosition::new(x, y));
+                w32_set_pos_noactivate(&w, x, y);
                 fde_float_show_vis(&w);
             }
         }) {
@@ -5537,13 +5844,17 @@ fn fde_float_show_ex(app: &tauri::AppHandle, count: i64, tip: &str, silent: bool
         if let Err(e) = app.run_on_main_thread(move || {
             // 排队期间可能已被另一次调用建好：改成原地更新，别再建一遍
             if let Some(w) = h_main.get_webview_window("fde-float") {
+                #[cfg(target_os = "windows")]
+                if let Ok(h) = w.hwnd() {
+                    pet_float_capture_user_focus(h.0);
+                }
                 fde_float_noactivate(&w);
                 let _ = w.eval(&format!(
                     "window.__fdeUpdate && window.__fdeUpdate({n}, {}, {keep})",
                     js_str(&tip_owned)
                 ));
                 let (x, y) = fde_float_pos(&h_main);
-                let _ = w.set_position(tauri::LogicalPosition::new(x, y));
+                w32_set_pos_noactivate(&w, x, y);
                 fde_float_show_vis(&w);
                 return;
             }
@@ -5663,10 +5974,25 @@ fn fde_float_hide(app: tauri::AppHandle) {
 #[tauri::command]
 fn fde_float_click(app: tauri::AppHandle) {
     use std::sync::atomic::Ordering;
+    // 🔴 2026-12-04：点浮窗是用户主动要唤起主窗 → 放行这一次激活，
+    // 否则焦点闸门会把焦点抢回旧程序，表现为「点了没反应 / 主窗到不了前台」。
+    #[cfg(target_os = "windows")]
+    {
+        pet_focus_log("click IPC arrived, allow=true, pin=false");
+        pet_allow_activate();
+    }
     // 点精灵 = 用户要干活了：解除钉住，允许随之收起
     PET_PIN.store(false, Ordering::SeqCst);
     fde_float_close(&app);
+    // 🔴 长期根治：闸门在整个 show_main 期间继续保持放行，直到主窗 set_focus
+    // 完成后才解除。旧顺序（disallow 在 show_main 前）会让 hide 的异步激活消息
+    // 撞上已恢复的闸门 → 把刚起来的主窗按旧快照压回后台。
     show_main(&app);
+    #[cfg(target_os = "windows")]
+    {
+        pet_disallow_activate();
+        pet_focus_log(&format!("click done, allow=false, foreground={:#x}", w32_fg() as usize));
+    }
 }
 
 /// 托盘「召唤 AI 邦灵」：无条件把精灵叫到屏上并**常驻**。
@@ -5677,6 +6003,10 @@ fn fde_float_click(app: tauri::AppHandle) {
 /// 召唤路径不看 enabled、不等消息、也不挂 9.2s 自动收起 —— 要看到就必须看得到。
 fn pet_summon(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering;
+    // 🔴 2026-12-05 打点：区分「第一次自动显示」与「托盘召唤」两条路径——二次召唤后点击失效，
+    // 这里记下召唤时的前台窗口，与后续 capture/gate 行对照即可锁定焦点快照是否被拍成主窗自己。
+    #[cfg(target_os = "windows")]
+    pet_focus_log(&format!("pet_summon from tray, fg={:#x}", w32_fg() as usize));
     // 🔴 2026-11-17 真机第二次踩坑（老8 点托盘「召唤 AI 邦灵」没反应）：
     //   早先这里「先 destroy 再重建」，想清掉可能的透明空窗。但 destroy 是**投递主线程异步执行**的，
     //   轮询 1.5s 后 tauri 侧句柄往往还在 → fde_float_show_ex 走「已存在」分支 →
@@ -5687,6 +6017,23 @@ fn pet_summon(app: &tauri::AppHandle) {
     // 钉住：召唤出来的精灵不自动消失（未读清零 / 主窗回前台都不收），等用户手工关。
     // 与 pet_autoshow 同理，pin 必须在显示**之前**置位。
     PET_PIN.store(true, Ordering::SeqCst);
+    // 🔴 2026-12-05 方案 B：托盘召唤强制重建 WebView2 输入状态。
+    // 窗口层已改原生 SetWindowPos（方案 A），但二次召唤后 WebView2 内部鼠标捕获可能已卡死；
+    // reload 是最彻底兜底（代价：白闪一下）。URL 带齐首次渲染参数，新页自行渲染正确，
+    // 随后 show_ex 的 __fdeUpdate 打到旧页/新页都无害。
+    #[cfg(target_os = "windows")]
+    {
+        let tip = "我在，点我打开邦信";
+        let sz = pet_size();
+        if let Some(w) = app.get_webview_window("fde-float") {
+            let _ = w.eval(&format!(
+                "location.replace('fde-float.html?n=0&t={}&k=1&sz={}')",
+                url_encode(tip),
+                sz
+            ));
+            pet_focus_log("pet_summon force reload issued");
+        }
+    }
     fde_float_show_ex(app, 0, "我在，点我打开邦信", true, true);
     // 作废上面为「纯提示」排的自动收起计时：召唤出来的精灵要留着，
     // 直到点它 / 主窗回前台 / 未读清零（与未读常驻同一套收起条件）。
@@ -5737,6 +6084,9 @@ fn pet_autoshow(app: &tauri::AppHandle) {
 #[tauri::command]
 fn pet_close(app: tauri::AppHandle) {
     use std::sync::atomic::Ordering;
+    // 🔴 2026-12-05 打点：验证 ✕ / 右键收起的 IPC 是否真的到达（第二次召唤后点不动时的分工判定）
+    #[cfg(target_os = "windows")]
+    pet_focus_log("pet_close IPC arrived");
     // 手工关 = 解除钉住，再真正收起
     PET_PIN.store(false, Ordering::SeqCst);
     fde_float_close(&app);
@@ -5747,6 +6097,10 @@ fn pet_close(app: tauri::AppHandle) {
 /// 松手后落点自动记忆（start_dragging 在 Windows 上立即返回，故轮询到位置稳定再存盘）。
 #[tauri::command]
 fn pet_drag_begin(app: tauri::AppHandle) {
+    // 🔴 2026-12-05 打点：判定「点邦灵被误判成拖动」——若点击后只见到这条、没有 fde_float_click，
+    // 就是 350ms/8px 阈值误触，而不是焦点层问题。
+    #[cfg(target_os = "windows")]
+    pet_focus_log("pet_drag_begin IPC arrived");
     let Some(w) = app.get_webview_window("fde-float") else {
         return;
     };
