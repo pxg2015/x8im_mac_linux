@@ -807,9 +807,12 @@ pub fn spawn_scheduler(app: tauri::AppHandle) {
                 std::thread::sleep(Duration::from_secs((next - now) as u64));
                 continue;
             }
-            if !BUSY.load(Ordering::SeqCst) {
-                kick(&app, "auto");
-            }
+            // 2026-12-10 老8定「有新版不要直接提示用户，除非自己点版本更新」：
+            // 自动通道彻底静默——不再 kick("auto")（那条路会弹系统原生确认框打断操作）。
+            // 发现新版只在右下角版本号留一个小圆点（前端 useUpdater.js 自己 fetch
+            // latest.json 判新版，与这条调度链无关）；用户主动点左下角版本号走
+            // win_upd_start → kick("manual") 才弹确认框、立即升级。
+            // sweep_updates 清理旧安装包照常保留。
             std::thread::sleep(Duration::from_secs(RECHECK_SECS));
         }
     });

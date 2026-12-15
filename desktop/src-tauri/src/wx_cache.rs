@@ -31,6 +31,10 @@ fn open(app: &AppHandle) -> Result<Connection, String> {
     let c = Connection::open(&p).map_err(|e| format!("打开本地库失败：{e}"))?;
     // 5s：插件一轮可能连写几千条，读要能等。
     let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+    // 2026-12-10：前向兼容——新查询引用 m.sender_name，但旧插件建的库可能没这列。
+    // 与 Go 插件 archive.go:191 同口径补列（已存在则报错忽略），消除
+    // 「新桌面端 + 旧插件」时间窗内打开 W消息即 no such column 崩溃。
+    let _ = c.execute_batch("ALTER TABLE wx_messages ADD COLUMN sender_name TEXT");
     Ok(c)
 }
 
@@ -44,6 +48,38 @@ fn has_table(c: &Connection, name: &str) -> bool {
     .ok()
     .flatten()
     .is_some()
+}
+
+/// 2026-12-08：微信默认昵称「微信用户」/「微信用户·0130」不算姓名。
+/// 这类名字在会话列表里没有辨识度（同屏多个都长一样），且它本来就是微信给的兜底，
+/// 不是对方起的名字。前端 display.js 的同类过滤管不到 W 消息这条链路，这里单点处理。
+fn is_generic_wx_name(n: &str) -> bool {
+    let s = n.trim();
+    if !s.starts_with("微信用户") { return false; }
+    let rest = s["微信用户".len()..].trim();
+    if rest.is_empty() { return true; }
+    let rest = rest.trim_start_matches(|c| matches!(c, '·' | '・' | '.' | '-' | ' '));
+    !rest.is_empty()
+        && rest.chars().count() <= 8
+        && rest.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 微信好友兜底名：wxid 尾 4 位（群聊取 @chatroom 前那段），让同屏多个泛名也能区分。
+fn wx_tail(talker: &str) -> String {
+    let t = talker.trim().trim_end_matches("@chatroom").trim_start_matches("wxid_");
+    let s: String = t.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    s
+}
+
+/// 会话/消息里显示的对方名字：客户备注优先 → 有意义的微信名 → 「微信好友·尾号」。
+/// customer 由用户在「设客户」里填，是唯一可信的人工名；泛名一律不裸奔。
+fn wx_disp_name(name: &str, customer: &str, talker: &str) -> String {
+    let cust = customer.trim();
+    if !cust.is_empty() { return cust.to_string(); }
+    let nm = name.trim();
+    if !nm.is_empty() && !is_generic_wx_name(nm) { return nm.to_string(); }
+    let tail = wx_tail(talker);
+    if tail.is_empty() { "微信好友".to_string() } else { format!("微信好友·{tail}") }
 }
 
 // ── 数据结构 ────────────────────────────────────────────────────────────────
@@ -72,6 +108,8 @@ pub struct WxMessage {
     pub text: String,
     pub create_time: i64,
     pub media_path: String,
+    /// 群消息发言人昵称（content 前缀「昵称:\n」，归档时单独存列）；空表示取不到。
+    pub sender_name: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -146,7 +184,7 @@ pub fn conversations(app: &AppHandle, limit: i64) -> Result<Vec<WxConversation>,
         .query_map([], |r| {
             Ok(WxConversation {
                 talker: r.get(0)?,
-                name: r.get(1)?,
+                name: wx_disp_name(&r.get::<_, String>(1)?, &r.get::<_, String>(3)?, &r.get::<_, String>(0)?),
                 is_group: r.get::<_, i64>(2)? != 0,
                 customer: r.get(3)?,
                 last_at: r.get(4)?,
@@ -194,17 +232,42 @@ pub fn messages(
         return Ok(vec![]);
     }
     let lim = if limit <= 0 { 100 } else { limit.min(500) };
-    let mut sql = String::from(
+    // 2026-12-08：与会话列表同口径取名（客户备注 > 真微信名 > 微信好友·尾号）。
+    // 消息表原本只查 display_name，泛名「微信用户·xxxx」会裸奔在每条消息头上。
+    let has_cust = has_table(&c, "wx_customers");
+    let (join_cust, cust_col) = if has_cust {
+        (
+            " LEFT JOIN wx_customers cc ON cc.wxid=m.talker",
+            "COALESCE(cc.customer_name,'')",
+        )
+    } else {
+        ("", "''")
+    };
+    let mut sql = format!(
         // 2026-11-10 修正：插件 INSERT 时 sender_id 传的是 nil（archive.go:1206），
         // 全表都是 NULL；原来直接 r.get::<i64>(4) 会让每一行读取失败，而
         // rows.flatten() 又把失败静默丢掉 → 前端拿到空数组显示「没有消息」。
         // 这里统一 COALESCE 成 0，content 也兜底空串，避免以后再被 NULL 卡住。
+        // 2026-12-10：群发言人若只是 wxid（没设群昵称），取通讯录 nick_name（remark）
+        // 显示；JOIN 不上（发言前缀本身已是昵称文本）时回落原值，私聊照常。
         "SELECT m.id, m.talker,
                 COALESCE(NULLIF(ct.display_name,''), m.talker) AS nm,
                 COALESCE(ct.is_group,0), COALESCE(m.sender_id,0), m.local_type,
                 COALESCE(m.content,''),
-                m.create_time, COALESCE(m.media_path,'')
-           FROM wx_messages m LEFT JOIN wx_contacts ct ON ct.wxid=m.talker WHERE 1=1",
+                m.create_time, COALESCE(m.media_path,''), {cust_col} AS cust,
+                CASE
+                  WHEN COALESCE(sc.nick_name,'') <> '' AND COALESCE(sc.remark,'') <> '' AND sc.remark <> sc.nick_name
+                    THEN sc.nick_name || '（' || sc.remark || '）'
+                  WHEN COALESCE(sc.nick_name,'') <> '' THEN sc.nick_name
+                  WHEN COALESCE(sc.remark,'') <> '' THEN sc.remark
+                  ELSE COALESCE(m.sender_name,'')
+                END
+           FROM wx_messages m
+           LEFT JOIN wx_contacts ct ON ct.wxid=m.talker
+           LEFT JOIN wx_contacts sc ON sc.wxid=m.sender_name
+           {join_cust} WHERE 1=1",
+        cust_col = cust_col,
+        join_cust = join_cust,
     );
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if !talker.is_empty() {
@@ -236,13 +299,14 @@ pub fn messages(
             Ok(WxMessage {
                 id: r.get(0)?,
                 talker: r.get(1)?,
-                talker_name: r.get(2)?,
+                talker_name: wx_disp_name(&r.get::<_, String>(2)?, &r.get::<_, String>(9)?, &r.get::<_, String>(1)?),
                 is_group: r.get::<_, i64>(3)? != 0,
                 sender_id: r.get(4)?,
                 kind,
                 text,
                 create_time: r.get(7)?,
                 media_path: r.get(8)?,
+                sender_name: r.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -832,8 +896,17 @@ pub async fn wx_pick_messages(
                 "SELECT m.id, m.talker, COALESCE(NULLIF(ct.display_name,''), m.talker),
                         COALESCE(ct.is_group,0), COALESCE(m.sender_id,0), m.local_type,
                         COALESCE(m.content,''),
-                        m.create_time, COALESCE(m.media_path,'')
-                   FROM wx_messages m LEFT JOIN wx_contacts ct ON ct.wxid=m.talker
+                        m.create_time, COALESCE(m.media_path,''),
+                        CASE
+                          WHEN COALESCE(sc.nick_name,'') <> '' AND COALESCE(sc.remark,'') <> '' AND sc.remark <> sc.nick_name
+                            THEN sc.nick_name || '（' || sc.remark || '）'
+                          WHEN COALESCE(sc.nick_name,'') <> '' THEN sc.nick_name
+                          WHEN COALESCE(sc.remark,'') <> '' THEN sc.remark
+                          ELSE COALESCE(m.sender_name,'')
+                        END
+                   FROM wx_messages m
+                   LEFT JOIN wx_contacts ct ON ct.wxid=m.talker
+                   LEFT JOIN wx_contacts sc ON sc.wxid=m.sender_name
                   WHERE m.id=?1",
                 params![id],
                 |r| {
@@ -850,6 +923,7 @@ pub async fn wx_pick_messages(
                         text,
                         create_time: r.get(7)?,
                         media_path: media,
+                        sender_name: r.get(9)?,
                     })
                 },
             );

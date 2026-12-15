@@ -11,8 +11,10 @@
 //     凭据库不可用时直接报错，不静默降级成明文文件。
 //  3) 收信用 BODY.PEEK[]（不标已读），前端打开信后显式 mail_mark_seen 标已读。
 //  4) 「撤回」按 A 降级：发前撤销窗口 + 发后一键补发更正，全部在前端实现，本协议层无撤回。
-//  5) 新邮件提醒：Rust 后台线程每 30 分钟查一次 UNSEEN（9:00–18:00，启动补查 +
+//  5) 新邮件提醒：Rust 后台线程每 30 分钟查一次（8:00–18:00，启动补查 +
 //     固定 0~10 分钟相位抖动），emit "x8mail" 给前端；不混进 IM 的 totalUnread。
+//     2026-12-09 老8：判据从「UNSEEN 计数变化」改为「UIDNEXT 或 UNSEEN 任一变化」——
+//     只盯 UNSEEN 会漏掉「已在手机/网页版读过」的新邮件（未读数不变 → 永不推送，只能手动刷新）。
 //  6) 所有 IMAP/SMTP 都是同步阻塞调用，统一丢进 tauri::async_runtime::spawn_blocking，
 //     不占 WebView/主线程。
 //  7) 2026-11-08 本地 SQLite 缓存：mail_list 只读缓存（进来秒出清单），mail_sync 负责
@@ -1063,11 +1065,13 @@ pub async fn mail_unseen(app: AppHandle) -> Result<u32, String> {
     .await
 }
 
-/// 后台轮询用：真实查服务器（30 分钟一次，不占面板打开路径）
-fn unseen_count(app: &AppHandle) -> Result<u32, String> {
+/// 后台轮询用：真实查服务器（30 分钟一次，不占面板打开路径）。
+/// 返回 (UIDNEXT, 未读数)：UIDNEXT 是收件箱最大 UID+1，SELECT 本身就带回、零额外请求，
+/// 任何新邮件（无论已读未读）都会让它变大；UNSEEN 兜住 UIDVALIDITY 重置等边界。
+fn unseen_count(app: &AppHandle) -> Result<(Option<u32>, u32), String> {
     let (_, secret, cfg) = creds(app)?;
     let mut sess = imap_login(&cfg, &secret)?;
-    sess.select("INBOX").map_err(|e| format!("收件箱不可读：{e}"))?;
+    let mb = sess.select("INBOX").map_err(|e| format!("收件箱不可读：{e}"))?;
     let set: std::collections::HashSet<u32> = sess
         .uid_search("UNSEEN")
         .map_err(|e| format!("查询未读失败：{e}"))?
@@ -1075,7 +1079,7 @@ fn unseen_count(app: &AppHandle) -> Result<u32, String> {
         .collect();
     let n = set.len() as u32;
     let _ = sess.logout();
-    Ok(n)
+    Ok((mb.uid_next, n))
 }
 
 // ── 后台新邮件轮询 ──────────────────────────────────────────────────────────
@@ -1088,9 +1092,10 @@ fn now_secs() -> u64 {
 }
 
 fn in_work_window() -> bool {
-    // chrono::Local 已按本机时区取小时；9:00–18:00（含 9 点，不含 18 点之后）
+    // chrono::Local 已按本机时区取小时；8:00–18:00（含 8 点，不含 18 点之后）
+    // 2026-12-09 老8：工作时段从 9 点提前到 8 点
     let h = chrono::Local::now().hour();
-    (9..18).contains(&h)
+    (8..18).contains(&h)
 }
 
 fn emit_unseen(app: &AppHandle, n: u32, reason: &str) {
@@ -1102,9 +1107,10 @@ fn emit_unseen(app: &AppHandle, n: u32, reason: &str) {
 /// 在 setup() 里调用一次。固定相位（0~10min）+ 每 30 分钟一次 + 启动补查 + 失败退避。
 pub fn spawn_poller(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut last: Option<u32> = None;
+        // (UIDNEXT, 未读数) 二元组：任一变化都算有动静
+        let mut last: Option<(u32, u32)> = None;
         let mut fail_streak: u32 = 0;
-        // 启动时先补查一次（覆盖 18:00 → 次日 9:00 的积压）
+        // 启动时先补查一次（覆盖 18:00 → 次日 8:00 的积压）
         poll_once(&app, &mut last, &mut fail_streak);
         // 固定相位：按启动时刻取 0~600s，之后每轮固定 30 分钟，不让相邻间隔缩到 10 分钟
         let phase = now_secs() % 600;
@@ -1118,22 +1124,52 @@ pub fn spawn_poller(app: AppHandle) {
     });
 }
 
-fn poll_once(app: &AppHandle, last: &mut Option<u32>, fail_streak: &mut u32) {
-    match unseen_count(app) {
-        Ok(n) => {
-            *fail_streak = 0;
-            // 只在数量变化或首次时推，避免每 30 分钟骚扰一次
-            if last.map(|v| v != n).unwrap_or(true) {
-                emit_unseen(app, n, "poll");
-                *last = Some(n);
-            }
-        }
-        Err(_) => {
-            // 凭据没配 / 网络断：静默跳过，指数退避，不弹错、不紧连重试
-            *fail_streak = (*fail_streak + 1).min(6);
+/// 轮询连续失败时落一行诊断日志（LOCALAPPDATA\BangXin\mail_poll.log，32KB 截断防无限增长）。
+/// 只在失败达阈值时写一次，成功路径零 IO。此前 Err 分支完全静默，线上「自动同步从不出现」查不到痕迹。
+fn poll_fail_log(msg: &str) {
+    use std::io::Write;
+    let local = match std::env::var("LOCALAPPDATA") {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let dir = std::path::Path::new(&local).join("BangXin");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("mail_poll.log");
+    if let Ok(md) = std::fs::metadata(&path) {
+        if md.len() > 32 * 1024 {
+            let _ = std::fs::remove_file(&path);
         }
     }
-    let _ = fail_streak; // 退避留给后续接入；当前固定间隔已足够稀疏
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{}] {}", chrono::Local::now().format("%m-%d %H:%M:%S"), msg);
+    }
+}
+
+fn poll_once(app: &AppHandle, last: &mut Option<(u32, u32)>, fail_streak: &mut u32) {
+    match unseen_count(app) {
+        Ok((next, n)) => {
+            *fail_streak = 0;
+            // 判据 = UIDNEXT 或未读数任一变化（首次必发）。UIDNEXT 兜住「已读新邮件」，
+            // 未读数兜住 UIDVALIDITY 重置等边界。只推一次，避免每 30 分钟骚扰。
+            let next_v = next.unwrap_or(0);
+            let changed = last
+                .map(|(ln, lv)| ln != next_v || lv != n)
+                .unwrap_or(true);
+            if changed {
+                emit_unseen(app, n, "poll");
+                *last = Some((next_v, n));
+            }
+        }
+        Err(e) => {
+            // 凭据没配 / 网络断：静默跳过，不弹错、不紧连重试。
+            // 连续失败达 3 次时落一行诊断日志（2026-12-09 老8 B 方案：留痕可查）。
+            let s = *fail_streak + 1;
+            *fail_streak = s.min(6); // 退避留给后续接入；当前固定间隔已足够稀疏
+            if s == 3 {
+                poll_fail_log(&format!("[mail_poll] 连续 3 次轮询失败：{e}"));
+            }
+        }
+    }
 }
 
 // 2026-11-08 回归测试：GBK / GB2312 主题必须解出中文，不能变成 U+FFFD（界面上的实心 ◆）。

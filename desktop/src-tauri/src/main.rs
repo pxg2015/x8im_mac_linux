@@ -35,32 +35,6 @@ mod upd_ui;
 // 未配置 X8_LOCAL_ASSETS_DIR 且 resource_dir()/app-assets 不存在时整个模块不激活。
 #[cfg(windows)]
 mod local_assets;
-
-/// 🔴 2026-11-16 Apple 吊销整改：mac 本地微信读取向导的**桩实现**。
-/// 原 `mac_wx_setup.rs`（重签 WeChat.app / 注入 get-task-allow / lldb attach 取库密钥 /
-/// 恢复原签名）已整体停用，文件留在 `_internal_wxlocal/` 以备申诉后复审。
-/// 这 4 个命令名保持注册，是为了让前端 `useWxMsg.js` 的探测有确定返回值（恒 unsupported），
-/// 而不是 `command not found`；前端据此永不弹向导。
-mod mac_wx_setup {
-    use serde_json::Value;
-    #[tauri::command]
-    pub fn wx_setup_state() -> Value {
-        serde_json::json!({ "supported": false, "reason": "当前版本未包含本地微信读取能力" })
-    }
-    #[tauri::command]
-    pub fn wx_setup_run() -> Value {
-        serde_json::json!({ "ok": false, "err": "当前版本未包含本地微信读取能力" })
-    }
-    #[tauri::command]
-    pub fn wx_restore_wechat() -> Value {
-        serde_json::json!({ "ok": false, "err": "当前版本未包含本地微信读取能力" })
-    }
-    #[tauri::command]
-    pub fn wx_wechat_relogin() -> Value {
-        serde_json::json!({ "ok": false, "err": "当前版本未包含本地微信读取能力" })
-    }
-}
-
 mod p2p_sidecar;
 mod mail;   // 2026-11-07 内置邮件（Rust 原生 IMAP/SMTP，方案 A）
 mod mail_cache; // 2026-11-08 客户端 SQLite 邮件缓存（清单/正文秒开）
@@ -886,12 +860,49 @@ fn macos_cached_exe() -> Option<std::path::PathBuf> {
     macos_bundle_exe(&dir.join("RustDesk.app"))
 }
 
-// 🔴 2026-11-16 Apple 吊销整改 B：已删除 macos_clear_bundle_quarantine() 与 RD_REPAIR_SH。
-// 理由：两者都会执行 `xattr -dr com.apple.quarantine`，其中 RD_REPAIR_SH 还是经
-// 「with administrator privileges」提权后执行 —— 在 Apple 公证扫描器眼里等同于
-// Gatekeeper bypass + 提权改系统目录，是本次账号被吊销的直接触发项之一。
-// 我们自己的包经 Developer ID 签名 + 公证后不需要剥隔离标记；直接 exec 也不经过
-// LaunchServices 的隔离检查，删除后不影响远程协助主链路。
+/// mac：尽力清掉**资源包内那份** bundle 的 quarantine（无提权、失败静默）。
+///
+/// 为什么还要清：dmg 下载会把 `com.apple.quarantine` 带给包内所有文件，
+/// Tauri 资源目录里那份 `bin/mac/RustDesk.app` 因此一直带隔离标记。
+/// 主链路已改为不启动它（见 assist_exe），但 `--get-id` 等 CLI 仍会 exec 它；
+/// 万一哪天有路径以 GUI 方式拉起，就会重演「RustDesk 已损坏」。
+/// 清不掉（属主是 root）也无所谓 —— 直接 exec 不走 Gatekeeper。
+#[cfg(target_os = "macos")]
+fn macos_clear_bundle_quarantine(exe: &std::path::Path) {
+    if let Some(bundle) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(bundle)
+            .output();
+    }
+}
+
+/// mac：修复被打包管线弄坏的 RustDesk.app 框架符号链接时用的脚本（写入 /tmp 后由
+/// 提权 osascript 调用）。内容对应 `甘/repair-rustdesk-bundle.sh` 已实测的逻辑。
+#[cfg(target_os = "macos")]
+const RD_REPAIR_SH: &str = r#"#!/bin/bash
+# 修复被打包管线弄坏的 RustDesk.app 框架符号链接（2026-10-18 甘真机根因）
+set -u
+B="$1"
+FW="$B/Contents/Frameworks"
+for f in "$FW"/*.framework; do
+  [ -d "$f/Versions/A" ] || continue
+  if [ ! -L "$f/Versions/Current" ]; then
+    [ -e "$f/Versions/Current" ] && rm -rf "$f/Versions/Current"
+    ln -s A "$f/Versions/Current"
+  fi
+  for e in "$f/Versions/A"/*; do
+    [ -e "$e" ] || continue
+    n=$(basename "$e")
+    [ "$n" = "Versions" ] && continue
+    if [ -L "$f/$n" ]; then :
+    elif [ -e "$f/$n" ]; then rm -rf "$f/$n"; ln -s "Versions/Current/$n" "$f/$n"
+    else ln -s "Versions/Current/$n" "$f/$n"; fi
+  done
+done
+/usr/bin/xattr -dr com.apple.quarantine "$B" 2>/dev/null
+/usr/bin/codesign --force --deep --sign - "$B" 2>&1 | grep -v '^$' || true
+"#;
 
 /// mac：检查某 RustDesk.app 的框架符号链接是否完好（纯只读、不提权）。
 ///
@@ -934,46 +945,129 @@ fn macos_bundle_symlinks_ok(bundle: &std::path::Path) -> bool {
     true
 }
 
-// 🔴 2026-11-16 Apple 吊销整改 C：已删除 macos_repair_bundle_symlinks()。
-// 它是 RD_REPAIR_SH 的唯一调用方（写 /tmp 脚本 → osascript 提权 bash 执行 →
-// 重签 /Applications 下的第三方 app），属同一处提权改造，一并移除。
+/// mac：提权修复某 RustDesk.app 被打包管线弄坏的框架符号链接结构
+/// （重建 `Versions/Current -> A` 与根级符号链接，清 quarantine，ad-hoc 重签）。
+/// 仅当 `macos_bundle_symlinks_ok` 返回 false 时才调用 —— 健康包不会被打扰。
+#[cfg(target_os = "macos")]
+fn macos_repair_bundle_symlinks(bundle: &std::path::Path) -> Result<(), String> {
+    let script_path = std::path::Path::new("/tmp/x8_repair_rd.sh");
+    if !script_path.exists() {
+        std::fs::write(script_path, RD_REPAIR_SH)
+            .map_err(|e| format!("写入修复脚本失败: {e}"))?;
+    }
+    let b = bundle.to_string_lossy().to_string();
+    let script = format!(
+        "do shell script \"bash '{}' '{}'\" with administrator privileges",
+        script_path.to_string_lossy(),
+        b
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("提权修复框架符号链接失败: {e}"))?;
+    if !out.status.success() {
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if se.contains("-128") || se.to_lowercase().contains("cancel") {
+            return Err(
+                "你取消了系统授权，远程协助组件修复未完成（重试并输入本机开机密码）".into(),
+            );
+        }
+        return Err(format!("远程协助组件框架修复失败：{se}"));
+    }
+    if macos_bundle_symlinks_ok(bundle) {
+        Ok(())
+    } else {
+        Err("远程协助组件框架符号链接修复后仍不完整，请重新安装或升级邦信客户端".into())
+    }
+}
 
-/// mac：定位一个「既可用于启动、也可用于 `--password`」的 RustDesk bundle。
+/// mac：把「启动用的」和「`--password` 用的」统一成**同一个 bundle**（A 方案，2026-10-17 老8 定）。
 ///
-/// 🔴 2026-11-16 Apple 吊销整改 C（重大变更）：**不再自行安装/搬移任何第三方 app**。
-/// 旧实现在 /Applications 缺失或结构损坏时，会用
-/// `do shell script "… ditto … mv … xattr -dr com.apple.quarantine …" with administrator privileges`
-/// 索要管理员密码、替换 /Applications 下的应用、剥掉 Gatekeeper 隔离属性 ——
-/// 在 Apple 公证扫描器眼里等同 Gatekeeper bypass + 提权改系统目录，是本次账号被吊销的
-/// 直接触发项之一，已整体删除（同批删除的还有 RD_REPAIR_SH 与 macos_repair_bundle_symlinks）。
+/// 🩸 事故链（甘真机 2026-10-17）：`rustdesk_path()` 返回邦信资源包里的
+/// `BangXin.app/Contents/Resources/bin/mac/RustDesk.app/...`，而 `--password` 硬编码跑
+/// `/Applications/RustDesk.app/...` —— 用户机器上两处**各有一份**（启动台里两个图标），
+/// 版本还可能不同；落位逻辑又是「已存在就跳过」，于是永远用 A 启动、拿 B 设密码。
+/// 跨版本 IPC 的 `Data::Config` 结构会变（ACK 是 1.5 才加的）→ 服务端反序列化失败 →
+/// 1s 无 ACK → 只报一句「未获得系统授权」，无从定位。
 ///
-/// 现策略（只读、无提权）：
-///   1) 用户在 /Applications 里自己装过官方 RustDesk → 直接复用（TCC 授权跨版本保留）；
-///      结构损坏时**不修**，只报可读原因让用户重装 —— 修它就得 ad-hoc 重签 + 改系统目录。
-///   2) 否则用下载到用户目录缓存（`~/Library/Application Support/BangXin/assist`）那份：
-///      只启动，不落位、不提权。注意该位置不满足 RustDesk 的 `is_installed()` 判据，
-///      `--password` 会被 CLI 静默拒绝（exit 0），调用方需按「免密不可用」降级。
-///   3) 都没有 → 报错，由前端引导用户从官网安装。
-///
-/// 返回 (canonical exe, 是否发生了替换)。第二个值恒为 false，保留仅为调用方签名兼容。
+/// 现在（2026-10-21 方案A，用户实证「升级后没复用之前已启用的 rustdesk」）：
+/// 已装的 `/Applications/RustDesk.app` **只要存在且结构完好就永远复用**，
+/// 不再按版本字符串去覆盖它 —— 否则 macOS「屏幕录制」TCC 授权会因二进制哈希变化而失效，
+/// 升级后被控端（要截自己屏）每次都得重设。缺失 / 结构损坏才提权把**内置这份**落位到
+/// `/Applications/RustDesk.app`，旧的那份改名成 `RustDesk.app.x8bak-<时间戳>` 留作回滚点（不做 rm -rf）。
+/// 复用已装副本还能顺带保证「启动实例」与「--password 实例」是同一 bundle（IPC 版本天然一致，
+/// 正是 2026-10-17 事故要达成的目标），比原版本号比对更稳。
+/// 返回 (canonical exe, 是否发生了替换)。
 #[cfg(target_os = "macos")]
 fn macos_canonical_exe(raw: &std::path::Path) -> Result<(std::path::PathBuf, bool), String> {
+    // raw = .../RustDesk.app/Contents/MacOS/rustdesk → 上三级即 .app bundle
+    let src = raw
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        .ok_or("内置 RustDesk 路径异常（不是 .app bundle）")?;
+    // 2026-10-21 方案A：不再用版本号比对决定复用（见下方逻辑）。
+    // 内置这份 RustDesk.app 的框架符号链接可能已被打包管线解引用弄坏（🩸2026-10-18 甘真机），
+    // 但**只在真正要 ditto 落位时才修它**（见下方替换分支）—— 健康已装副本被复用时绝不碰
+    // 内置这份的签名，避免任何不必要的 ad-hoc 重签。
+    let _ = macos_bundle_version(src);
     let inst_dir = std::path::Path::new("/Applications/RustDesk.app");
-    if let Some(exe) = macos_installed_exe() {
+    // 已经就是 /Applications 那份（调用方传错/未来重构）→ 直接返回，绝不 ditto 自己到自己
+    if src == inst_dir {
+        return macos_installed_exe().map(|p| (p, false)).ok_or_else(|| {
+            "远程协助组件异常（/Applications/RustDesk.app 内无可执行文件）".to_string()
+        });
+    }
+    let inst_exe = macos_installed_exe().unwrap_or_else(|| inst_dir.join("Contents/MacOS/rustdesk"));
+    if inst_exe.is_file() {
+        // 2026-10-21 方案A：已装副本**健康即永远复用**，绝不碰它的签名/内容 → TCC 授权跨版本保留。
         if macos_bundle_symlinks_ok(inst_dir) {
-            return Ok((exe, false));
+            return Ok((inst_exe, false));
         }
-        return Err(
-            "已安装的 RustDesk 结构不完整，请在「应用程序」里删除它后从官网重新安装".into(),
-        );
+        // 已装副本结构损坏（框架符号链接断）才尝试修复；修复会 ad-hoc 重签（必然丢 TCC），
+        // 但损坏副本本就无法启动，修好比保留授权更优先。修复后仍完好则复用，否则落到下方替换。
+        if macos_repair_bundle_symlinks(inst_dir).is_ok() && macos_bundle_symlinks_ok(inst_dir) {
+            return Ok((inst_exe, false));
+        }
+        // 修复失败 → 落到下方整包替换（TCC 必然失效，但已是「无可用副本」时的唯一出路）
     }
-    if let Some(exe) = macos_cached_exe() {
-        return Ok((exe, false));
+    // 进入替换分支：先确保内置这份 RustDesk.app 结构完好（框架符号链接断会导致启动即崩），
+    // 坏了就提权自愈（ad-hoc 重签，必然丢 TCC，但这是「无可用副本」时的唯一出路，可接受）。
+    if !macos_bundle_symlinks_ok(src) {
+        let _ = macos_repair_bundle_symlinks(src);
     }
-    if raw.is_file() {
-        return Ok((raw.to_path_buf(), false));
+    // 先 ditto 到隐藏的临时目录，校验可执行后再换位 —— 换位失败时用户的旧 app 仍可用
+    // 顺手清掉**源**（资源包那份）的隔离标记：否则以后任何以 GUI 方式拉起它的路径
+    // 都会重演「RustDesk 已损坏」（直接 exec 不受影响，故失败即忽略）。
+    macos_clear_bundle_quarantine(raw);
+    let mk = format!(
+        "do shell script \"/bin/rm -rf /Applications/.X8RD.incoming ; \
+         /usr/bin/ditto '{}' /Applications/.X8RD.incoming ; \
+         [ -x /Applications/.X8RD.incoming/Contents/MacOS/rustdesk ] || exit 3 ; \
+         BAK=/Applications/RustDesk.app.x8bak-`/bin/date +%s` ; \
+         /bin/mv /Applications/RustDesk.app $BAK 2>/dev/null ; \
+         /bin/mv /Applications/.X8RD.incoming /Applications/RustDesk.app ; \
+         /usr/bin/xattr -dr com.apple.quarantine /Applications/RustDesk.app || true\" \
+         with administrator privileges",
+        src.to_string_lossy()
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &mk])
+        .output()
+        .map_err(|e| format!("提权执行失败: {e}"))?;
+    if !out.status.success() {
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if se.contains("-128") || se.to_lowercase().contains("cancel") {
+            return Err("你取消了系统授权，远程协助组件未安装（重试并输入本机开机密码）".into());
+        }
+        return Err(format!("远程协助组件落位失败（/Applications 写入被拒或包不完整）：{se}"));
     }
-    Err("远程协助组件未就绪，请重新下载或升级邦信客户端".into())
+    // 落位后重新按 CFBundleExecutable 取（名字可能是 RustDesk 而非 rustdesk）
+    let landed = macos_installed_exe().ok_or_else(|| {
+        "远程协助组件落位失败（/Applications/RustDesk.app 内无可执行文件）".to_string()
+    })?;
+    Ok((landed, true))
 }
 
 /// mac/linux：提权把永久密码写进官方 RustDesk。Err 里带**真实原因**（stdout/stderr）。
@@ -989,10 +1083,7 @@ fn macos_canonical_exe(raw: &std::path::Path) -> Result<(std::path::PathBuf, boo
 /// ⚠️ 2026-10-17（老8 定 A 方案）：返回类型从 `bool` 改成 `Result<(), String>`，
 /// 把所有失败原因**分档上抛**。旧实现三种完全不同的故障（用户取消 / 位置校验不过 /
 /// IPC 无 ACK）被压成同一句「未获得系统授权」，甘真机因此卡了两轮、我们都看不出问题在哪。
-/// 🔴 2026-11-16 Apple 吊销整改：本函数现在**只用于 Linux**。mac 分支（osascript 提权写密码）
-/// 已整段删除 —— 它是本次账号被吊销的触发项之一，且 mac 组件不再落位 /Applications 后
-/// 该路径本就不满足 RustDesk 的 `is_installed()` 判据。mac 上密码改为用户手动输入。
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(windows))]
 fn unix_set_permanent_password(exe: &std::path::Path, pw: &str) -> Result<(), String> {
     // 兜底校验：pw 会被拼进 osascript/pkexec 的 shell 字符串（无引号包裹转义），
     // 只放行前端生成的 [A-Za-z0-9] 随机密码（与服务端 setid 校验同口径），
@@ -1000,8 +1091,52 @@ fn unix_set_permanent_password(exe: &std::path::Path, pw: &str) -> Result<(), St
     if pw.len() < 8 || !pw.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("密码格式不合法".into());
     }
-    // 🔴 2026-11-16 Apple 吊销整改：原 mac 分支（osascript 提权执行 `rustdesk --password`）
-    // 已整段删除，本函数现在只有 Linux 分支。mac 侧不再索要管理员权限、不再写永久密码。
+    #[cfg(target_os = "macos")]
+    {
+        // A 方案（2026-10-17 老8 定）：落位已前置到 macos_canonical_exe()，
+        // 这里拿到的 exe 必须已经在 /Applications/RustDesk.app 内 —— 与启动实例是同一份 bundle、
+        // 同一版本，否则跨版本 IPC 拿不到 ACK（见 macos_canonical_exe 的注释）。
+        let p = exe.to_string_lossy().to_string();
+        if !p.starts_with("/Applications/RustDesk.app/") {
+            return Err(format!(
+                "远程协助组件未就位（{p}），请重试以完成安装到 /Applications"
+            ));
+        }
+        let script = format!(
+            "do shell script \"'{}' --password {}\" with administrator privileges",
+            p, pw
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("提权执行失败: {e}"))?;
+        let so = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !out.status.success() {
+            if se.contains("-128") || se.to_lowercase().contains("cancel") {
+                return Err("你取消了系统授权，远程协助密码未写入（重试并在弹框输入本机开机密码）".into());
+            }
+            return Err(format!(
+                "提权写密码失败：{}",
+                if se.is_empty() { so.as_str() } else { se.as_str() }
+            ));
+        }
+        if so.contains("Done!") {
+            return Ok(());
+        }
+        if so.contains("Installation and administrative privileges") {
+            // is_installed() 不过：路径对了但 APP_NAME 不符，或落到别的副本上
+            return Err(format!(
+                "RustDesk 未通过安装位置校验（{p}），远程协助组件必须是 /Applications/RustDesk.app"
+            ));
+        }
+        if so.is_empty() {
+            return Err(
+                "远程协助密码写入无响应（RustDesk 未在运行或版本不匹配），请重试".into()
+            );
+        }
+        return Err(format!("远程协助密码写入失败：{so}"));
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let p = exe.to_string_lossy().to_string();
@@ -1452,12 +1587,7 @@ fn ensure_rustdesk_blocking(app: tauri::AppHandle, expected_rid: String, passwor
             });
         }
         // Err 里带真实原因（用户取消 / 位置校验不过 / IPC 无 ACK），不再压成一句万能文案
-        // 🔴 2026-11-16 Apple 吊销整改：mac 不再自动写永久密码（原走 osascript 提权，
-        // 是本次账号被吊销的触发项之一）；密码改为用户在 RustDesk 界面手动查看/输入。
-        #[cfg(all(unix, not(target_os = "macos")))]
         unix_set_permanent_password(&exe, pw)?;
-        #[cfg(target_os = "macos")]
-        let _ = (&exe, pw);
         // 清理临时实例（open_rustdesk 之后按需再拉；与 Windows 就绪链路同套路）
         kill_rustdesk_procs();
         // 密码就绪后才切审批模式（免 Accept 按钮；官方无 hide_cm，面板 3s 自最小化）
@@ -1718,11 +1848,11 @@ fn mac_install_rustdesk() -> Result<String, String> {
     if !dt.success() {
         return Err("组件落位失败，请重试".into());
     }
-    // 🔴 2026-11-16 Apple 吊销整改 B：已删除原先这里的
-    //   `xattr -dr com.apple.quarantine <dst>`
-    // 说明：我们对缓存里的组件一律用 CLI 直接 exec，不经过 LaunchServices，因此不会触发
-    // Gatekeeper 的隔离检查；而「主动剥隔离属性」在公证扫描器眼里是绕过 Gatekeeper 的动作，
-    // 是本次被吊销的触发项之一。若将来改为 GUI 拉起，应走正常签名/公证，不得再 xattr 去掉。
+    // 清隔离标记：不清会触发 Gatekeeper「已损坏」。用户对自己的文件有 xattr 权限，无需提权。
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&dst)
+        .output();
     if macos_cached_exe().is_none() {
         return Err("组件安装后未找到可执行文件，请到下载页手动安装".into());
     }
@@ -2419,15 +2549,23 @@ fn park_pid_windows(pids: &std::collections::HashSet<u32>) {
 }
 
 /// mac/linux 对应实现：隐藏官方 RustDesk 的全部窗口（等价 Windows EnumWindows+SW_HIDE）。
-///   mac：**2026-11-16 已停用**。原实现是
-///        `osascript -e 'tell application "System Events" to set visible of process "rustdesk" to false'`，
-///        即用 UI 脚本把另一个进程的窗口设为不可见 —— 这在 Apple 公证扫描器眼里是
-///        隐蔽远控的典型特征（也是本次账号被吊销的触发项之一），已整段删除。
-///        代价：被控端待控时，官方 RustDesk 的连接面板会显示出来（功能不受影响，只是视觉回退）。
-///        后续如需隐藏，只能用 NSRunningApplication.hide()（进程内 API），不得再用 AppleScript。
+///   mac：osascript 让 System Events 把 rustdesk 进程的所有窗口设为不可见。需邦信在
+///        「系统设置-隐私与安全性-辅助功能」获授权；未授权时静默失败（窗口照常显示，
+///        远程功能本身不受影响）。
 ///   linux：wmctrl 可用时把 rustdesk 类窗口置 hidden（发行版未装 wmctrl 则跳过）。
+/// 被控端待控期间可反复调用（见 hide_assist_windows_while_running）——官方客户端无
+/// hide_cm，对端连入时连接管理器窗口会晚于启动期出现，只有持续隐藏才盖得住。
 #[cfg(not(windows))]
 fn hide_assist_windows() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to set visible of process \"rustdesk\" to false",
+            ])
+            .output();
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // wmctrl -lx 行：`0x04200000  0 rustdesk.Rustdesk  host  title`，第 3 列是类名
@@ -2577,6 +2715,7 @@ mod evq {
         serde_json::json!({ "seq": cur, "events": evs })
     }
 }
+
 
 /// 下载目录（Windows `%USERPROFILE%\Downloads`；其余 `~/Downloads`）。
 /// 2026-10-23 S2：抽成函数 —— download_file 落盘与 reveal_file 的目录校验必须用同一份定义，
@@ -3855,6 +3994,7 @@ async fn download_file(app: tauri::AppHandle, url: String, token: String, name: 
     let safe = sanitize_filename(&name);
     let dest = dir.join(&safe);
 
+
     // 2026-10-23 重构：**弃用系统 curl，改为进程内 blocking HTTP 下载**。
     // 原因（老8 真机报错）：`curl: (6) getaddrinfo() thread failed to start`
     // —— Windows 版 curl 的异步 DNS 解析要另起线程，线程创建失败就直接解析不了域名，
@@ -3961,15 +4101,23 @@ async fn reveal_file(path: String) -> Result<(), String> {
     if !p.is_file() {
         return Err("文件尚未下载，无法定位".into());
     }
-    // 2026-10-23 S2：只允许定位「下载目录内」的文件。
+    // 2026-10-23 S2：只允许定位「白名单目录内」的文件。
     // 旧实现直接 explorer /select, <任意路径>：前端（或被注入的脚本）传什么就打开什么，
     // 等于把「定位文件」变成任意本地路径存在性探测器 + 文件管理器导航能力。
     // 两侧都 canonicalize：a) 吃掉 `..`/符号链接；b) Windows 统一成 `\\?\C:\...` 前缀，比较才可靠。
+    // 2026-12-08（老8 报「文件收到了但点『在文件夹中显示』提示收不到」）：
+    // 落盘早已迁到「保存目录」auto_saved_dir()（默认 安装目录\downfiles，可在资料里改），
+    // 但这里还只认 downloads_dir() —— 两者漂移导致刚落盘的文件反而被自己的白名单拦下。
+    // 改为「下载目录 ∪ 保存目录」双白名单：文件落哪就能定位哪，仍是白名单、不放开任意路径。
     let dir = downloads_dir();
+    let saved = auto_saved_dir();
     let canon_p = std::fs::canonicalize(&p).map_err(|e| format!("无法解析路径：{}", e))?;
     let canon_dir = std::fs::canonicalize(&dir).map_err(|e| format!("无法解析下载目录：{}", e))?;
-    if !canon_p.starts_with(&canon_dir) {
-        return Err("只允许在下载目录中定位文件".into());
+    // 保存目录可能尚未创建（canonicalize 失败）→ 忽略这一支，不阻塞下载目录判定。
+    let canon_saved = std::fs::canonicalize(&saved).ok();
+    let in_saved = canon_saved.as_ref().map(|c| canon_p.starts_with(c)).unwrap_or(false);
+    if !canon_p.starts_with(&canon_dir) && !in_saved {
+        return Err("只允许在下载目录或保存目录中定位文件".into());
     }
     let path = canon_p.to_string_lossy().to_string();
 
@@ -6916,12 +7064,8 @@ async fn detect_wechat() -> bool {
         }
         #[cfg(target_os = "macos")]
         {
-            // 🔴 2026-11-16 Apple 吊销整改：原用完整路径 `WeChat.app/Contents/MacOS/WeChat`
-            // 做 pgrep -f 匹配，该字符串会留在主二进制里被公证扫描器读到。
-            // 改为按进程名精确匹配（macOS 微信进程名恒为 WeChat）——功能等价，
-            // 但不再把第三方 app 的内部路径写进我们的签名包。
             Command::new("pgrep")
-                .args(["-x", "WeChat"])
+                .args(["-f", "WeChat.app/Contents/MacOS/WeChat"])
                 .output()
                 .map(|o| !o.stdout.is_empty())
                 .unwrap_or(false)
@@ -8132,6 +8276,7 @@ fn decode_sig_text(s: &str) -> Result<String, String> {
 /// 阶段经 `x8-upd-stage` 事件推给前端。这样即使前端 JS / WebView2 抽风，升级照跑。
 // win_upd_start 已迁移到 updater 模块（同步 fn，见 updater.rs）
 
+
 /// 版本号比较：把 "1.6.3" / "1.6.10" 拆成数字段逐段比。
 /// 返回 Ordering；无法解析的段按 0 处理（"1.6.x" 之类）。
 #[cfg(windows)]
@@ -8154,6 +8299,7 @@ fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
     }
     std::cmp::Ordering::Equal
 }
+
 
 /// 2026-11-02 白屏自愈：WebView2 长挂机 / 系统睡眠后渲染上下文丢失，
 /// 主窗客户区变白板（标题栏是系统画的所以照常显示）。唯一稳定恢复手段是 reload 远程页。
@@ -9167,6 +9313,8 @@ async fn x8_rebuild_ui(app: tauri::AppHandle) -> Result<String, String> {
     restart_in_place(&app).await
 }
 
+
+
 fn main() {
     // 2026-10-23 老8：先上硬单实例锁，再初始化任何 GUI/WebView（顺序不能反，
     // 反了会先闪一下登录窗再退出，观感像崩溃）。
@@ -9319,10 +9467,6 @@ fn main() {
             wx_cache::wx_customer_list,
             wx_cache::wx_customer_set,
             wx_cache::wx_status,
-            mac_wx_setup::wx_setup_state,
-            mac_wx_setup::wx_setup_run,
-            mac_wx_setup::wx_restore_wechat,
-            mac_wx_setup::wx_wechat_relogin,
             wx_cache::wx_sync_now,
             wx_cache::wx_set_active,
             wx_cache::wx_pick_messages,
