@@ -257,8 +257,14 @@ fn probe(app: &tauri::AppHandle) -> Result<bool, String> {
     let updater = app
         .updater()
         .map_err(|e| format!("初始化升级组件失败: {e}"))?;
-    let found = tauri::async_runtime::block_on(updater.check())
-        .map_err(|e| format!("检查更新失败: {e}"))?;
+    // 2026-12-17：check 加 20s 超时，避免网络卡住让调度线程永久挂死
+    let found = match tauri::async_runtime::block_on(tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        updater.check(),
+    )) {
+        Err(_) => return Err("检查更新超时（20 秒无响应）".to_string()),
+        Ok(r) => r.map_err(|e| format!("检查更新失败: {e}"))?,
+    };
     let cur = app.package_info().version.to_string();
     let Some(update) = found else {
         // 回到 idle：之前提示过的版本已经装上了（或服务器收回），前端据此收起确认条
@@ -274,6 +280,19 @@ fn probe(app: &tauri::AppHandle) -> Result<bool, String> {
         return Ok(false);
     };
     let ver = update.version.clone();
+    // 2026-12-17：兜底拦截「不高于当前版本」的新版（同版/旧版绝不能再提示升级）
+    if ver_ge(&cur, &ver) {
+        st_set(|s| {
+            if s.stage == "available" || s.stage == "idle" {
+                s.stage = "idle".to_string();
+                s.ver.clear();
+                s.got = 0;
+                s.total = 0;
+            }
+        });
+        mac_log(&format!("[upd] 忽略不高于当前版本的新版 v{ver}（当前 v{cur}）"));
+        return Ok(false);
+    }
     // 同一版本已经提示过、且用户点了「稍后」→ 静默期内不重复打扰
     let s = st_get();
     if s.snooze_until > now_secs() && s.snooze_ver == ver {
@@ -307,14 +326,40 @@ fn run_install(app: &tauri::AppHandle) -> Result<String, String> {
     let updater = app
         .updater()
         .map_err(|e| format!("初始化升级组件失败: {e}"))?;
-    let found = tauri::async_runtime::block_on(updater.check())
-        .map_err(|e| format!("检查更新失败: {e}"))?;
+    let cur = app.package_info().version.to_string();
+    let found = match tauri::async_runtime::block_on(tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        updater.check(),
+    )) {
+        Err(_) => {
+            let msg = "检查更新超时（20 秒无响应）".to_string();
+            st_set(|s| {
+                s.stage = "failed".to_string();
+                s.err = msg.clone();
+            });
+            emit_stage(app, "failed", 0, 0, &msg);
+            mac_log(&format!("[upd] {msg}"));
+            return Err(msg);
+        }
+        Ok(r) => r.map_err(|e| format!("检查更新失败: {e}"))?,
+    };
     let Some(update) = found else {
-        st_set(|s| s.stage = "idle".to_string());
+        st_set(|s| {
+            s.stage = "idle".to_string();
+            s.ver.clear();
+        });
         mac_log("[upd] 复查已无新版，本轮结束");
         return Ok("no-update".to_string());
     };
     let ver = update.version.clone();
+    if ver_ge(&cur, &ver) {
+        st_set(|s| {
+            s.stage = "idle".to_string();
+            s.ver.clear();
+        });
+        mac_log(&format!("[upd] 复查已无新版（v{ver} 不高于当前 v{cur}）"));
+        return Ok("no-update".to_string());
+    }
     mac_log(&format!("[upd] 开始下载 v{ver}（{}）", update.download_url));
 
     st_set(|s| {

@@ -451,12 +451,9 @@ impl Plugin {
             if i % 10 == 9 && self.get(&self.spec.health, 800).is_ok() {
                 return true;
             }
-            // 非 mac：子进程没了就别傻等满 30s（launchd 域下本进程看不到 pid）。
-            #[cfg(not(target_os = "macos"))]
-            {
-                if !self.running() {
-                    return ready.is_file() || self.get(&self.spec.health, 800).is_ok();
-                }
+            // 子进程没了就别傻等满 30s。
+            if !self.running() {
+                return ready.is_file() || self.get(&self.spec.health, 800).is_ok();
             }
             std::thread::sleep(Duration::from_millis(PROBE_INTERVAL_MS));
         }
@@ -469,15 +466,7 @@ impl Plugin {
             return Err("应用正在退出".to_string());
         }
 
-        // 🔴 2026-11-16 Apple 吊销整改：macOS 不再经 LaunchAgent / 提权通道拉起外部组件，
-        // 也不再 attach 任何第三方进程。签名分发版不包含本地微信读取能力。
-        #[cfg(target_os = "macos")]
-        {
-            return Err("当前版本未包含本地微信读取能力（签名分发版已移除该功能）".to_string());
-        }
-
-        // ── 非 macOS（Windows / Linux）：本进程直接 spawn 子进程，持句柄、靠 stdin 传令牌。 ──
-        #[cfg(not(target_os = "macos"))]
+        // 2026-12-17 恢复：三端统一由宿主直接 spawn 子进程（持句柄、stdin 首帧传令牌）。
         {
         // 已在跑 → 复用
         {
@@ -641,9 +630,6 @@ impl Plugin {
 
     /// 2026-11-10 P1-1：先请插件优雅收尾，等 2s，超时才 TerminateProcess。
     fn stop_with(&self, graceful: bool) {
-        // 🔴 2026-11-16 整改：macOS 不再使用 LaunchAgent 常驻，故删除 bootout / 端口反杀
-        // 这套 mac 专用收尾（该段曾调用系统服务管理器与按端口杀进程）。
-        #[cfg(not(target_os = "macos"))]
         {
             let mut g = self.child.lock().unwrap();
             let Some(mut c) = g.take() else { return };

@@ -341,12 +341,8 @@ fn installed_assist_path() -> Option<std::path::PathBuf> {
 /// `Command::output()` 会阻塞到子进程结束（起 X8Assist 取 ID 常需数秒），
 /// 主线程被占死 → 整窗「未响应」（实测踩过）。async 后落到运行时线程池。
 #[tauri::command]
-async fn get_rustdesk_id(app: tauri::AppHandle) -> Result<String, String> {
-    // 2026-10-24 P1-RS-1：rustdesk_get_id 保持同步 fn，但它是阻塞子进程等待（Command::output），
-    // 在 async 命令里直调会占死 tokio worker —— 调用处用 spawn_blocking 包住（与 download_file 同款）。
-    tauri::async_runtime::spawn_blocking(move || rustdesk_get_id(&app))
-        .await
-        .map_err(|e| format!("取 RustDesk ID 线程异常：{e}"))?
+async fn get_rustdesk_id(_app: tauri::AppHandle) -> Result<String, String> {
+    Err("远程协助暂不支持 macOS/Linux".into())
 }
 
 /// 2026-10-15 老8 点头：远程协助统一走自建 RustDesk 服务器（地址见构建期注入的 RD_SERVER，
@@ -511,9 +507,7 @@ fn ensure_rustdesk_server_config() -> Result<(), String> {
 /// 本命令只做幂等写盘（一致时不动文件、不杀进程、不弹任何系统授权），可安全地在登录链路调用。
 #[tauri::command]
 async fn ensure_assist_server() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(ensure_rustdesk_server_config)
-        .await
-        .map_err(|e| format!("远程协助配置线程异常：{e}"))?
+    Err("远程协助暂不支持 macOS/Linux".into())
 }
 
 fn rustdesk_get_id(app: &tauri::AppHandle) -> Result<String, String> {
@@ -1232,10 +1226,8 @@ read_jobs = []
 /// 直接跑在 async 命令里会占死 tokio worker（拖累 IPC 等其它任务）。照 download_file 范式：
 /// 整段逻辑移入 spawn_blocking（阻塞线程池），async 壳只做转发；各平台分支代码原样不动。
 #[tauri::command]
-async fn ensure_rustdesk(app: tauri::AppHandle, expected_rid: String, password: String) -> Result<EnsureOut, String> {
-    tauri::async_runtime::spawn_blocking(move || ensure_rustdesk_blocking(app, expected_rid, password))
-        .await
-        .map_err(|e| format!("远程协助就绪线程异常：{e}"))?
+async fn ensure_rustdesk(_app: tauri::AppHandle, _expected_rid: String, _password: String) -> Result<EnsureOut, String> {
+    Err("远程协助暂不支持 macOS/Linux".into())
 }
 
 fn ensure_rustdesk_blocking(app: tauri::AppHandle, expected_rid: String, password: String) -> Result<EnsureOut, String> {
@@ -1479,24 +1471,7 @@ fn ensure_rustdesk_blocking(app: tauri::AppHandle, expected_rid: String, passwor
 /// 都随安装包装好，不需要系统级安装（保持与现有链路一致，不给用户多一个按钮）。
 #[tauri::command]
 async fn install_rustdesk() -> Result<String, String> {
-    // 2026-10-24 P1-RS-5：linux_install_rustdesk 内含 curl/wget .output() + pkexec .output()
-    // （用户授权可无限阻塞），直跑 async 体占死 tokio worker。移入 spawn_blocking。
-    tauri::async_runtime::spawn_blocking(|| {
-        #[cfg(target_os = "linux")]
-        {
-            linux_install_rustdesk()
-        }
-        #[cfg(windows)]
-        {
-            win_install_assist()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            mac_install_rustdesk()
-        }
-    })
-    .await
-    .map_err(|e| format!("远程协助组件安装线程异常：{e}"))?
+    Err("远程协助暂不支持 macOS/Linux".into())
 }
 
 /// Windows：按需下载安装品牌化 X8Assist（2026-11-11 方案 A：组件不再打进安装包）。
@@ -2193,75 +2168,8 @@ fn assist_exe(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 /// 2026-10-16：async —— 内部 kill_rustdesk_procs（taskkill .output()）等阻塞调用
 ///             不得占主线程，否则点「一键连接」也会整窗未响应。
 #[tauri::command]
-async fn open_rustdesk(app: tauri::AppHandle, target: String, password: Option<String>) -> Result<(), String> {
-    // 2026-10-24 P1-RS-2：整段（kill taskkill/pkill .output() + 多次 fs 写 + 再杀进程）都是阻塞调用，
-    // 直跑 async 体占死 tokio worker（AppHangB1 冻结病灶残留）。移入 spawn_blocking，async 壳只转发。
-    tauri::async_runtime::spawn_blocking(move || {
-    if target.trim().is_empty() {
-        // 空 = 按需启动本机 X8Assist 进入待控状态，等对方连入。
-        // 2026-10-16 老8 定（性能优先）：**不再开机常驻**（installer.nsh 已删 HKLM Run 自启），
-        // 只在「接受远程协助」时拉起，协助结束或空闲由 assist_idle_reap / close_rustdesk 回收。
-        // 启动方式 = **主进程模式（不带 `--server`）**，两点实测依据：
-        //   · `--server` 会置 IS_SERVER=true，于是 `src/server/connection.rs:2836` 在连接建立时
-        //     `run_as_user("--tray")` 拉起托盘进程 → 托盘出现 X8Assist 图标（老8 不要）。
-        //   · 主进程模式 IS_SERVER=false → 不拉 `--tray`；本机实测（自连 255610226）进程数不增、
-        //     无托盘，且 IPC 管道 `X8Assist\query` 正常就绪（供邦信驱动），冷启动 `--get-id` 0.2s。
-        // 窗口保持隐藏：hide_cm 三项（连接管理器窗口不出现）。
-        // 2026-10-15 老8 要求：先结束已有实例再拉起，避免多实例并存（hbbs 注册互踩）
-        kill_rustdesk_procs();
-        // 2026-10-15：连接前幂等确保自建服务器配置已写入（防「配置没落位」打回公共节点）
-        // 🔴 2026-11-06：写不进去直接报错，别把用户送到官方节点去撞「Key 不匹配」
-        ensure_rustdesk_server_config().map_err(|e| format!("远程协助服务器配置未就绪：{e}"))?;
-        // 2026-10-16 老8：本机进入待控状态前，先把「连接管理器窗口」（含权限面板）关成不显示
-        ensure_approve_config();
-        // 2026-10-15 老8 定：必须品牌化 X8Assist.exe，未装报错提示重装/升级
-        let exe = assist_exe(&app)?;
-        Command::new(&exe)
-            .spawn()
-            .map_err(|e| format!("启动 RustDesk 失败: {e}"))?;
-        // 2026-10-16 老8：主窗（你的桌面）别盖在邦信上 —— 后台线程重试隐藏
-        hide_assist_windows_retried();
-        // mac/linux：官方客户端无 hide_cm，对端连入时连接管理器仍会弹（无 Accept 按钮、
-        // 3s 自最小化）—— 待控期间持续隐藏所有 rustdesk 窗口，视觉与 Windows 一致。
-        #[cfg(not(windows))]
-        hide_assist_windows_while_running();
-        Ok(())
-    } else if target.chars().all(|c| c.is_ascii_digit()) {
-        // 纯数字 = 对方 ID，直接发起控制；带密码则一并下发（免输密码/免确认）
-        // 2026-10-15：连接前幂等确保自建服务器配置已写入（防「配置没落位就直连」打回公共节点）
-        // 2026-10-15 老8 要求：先结束已有实例再拉起，避免多实例并存
-        // 🔴 2026-11-06：同上，配置未就绪一律中断，不静默连公共节点
-        ensure_rustdesk_server_config().map_err(|e| format!("远程协助服务器配置未就绪：{e}"))?;
-        kill_rustdesk_procs();
-        // 2026-10-16 老8：旧实例已退出、新进程尚未启动 —— 正是把本机保存的该对端偏好
-        // 写成顺手值的时机（画面适应窗口 + 收起工具栏），用户点一下就走，不必再调菜单。
-        let _ = ensure_peer_prefs(&target);
-        // 2026-10-16 老8：控制端同理 —— 本机会话窗口（权限面板）不要弹
-        ensure_approve_config();
-        // 2026-10-15 老8 定：控制端同样必须品牌化 X8Assist.exe
-        let exe = assist_exe(&app)?;
-        let mut cmd = Command::new(&exe);
-        cmd.arg("--connect").arg(&target);
-        if let Some(p) = password.as_deref().filter(|p| !p.is_empty()) {
-            cmd.arg("--password").arg(p);
-        }
-        cmd.spawn().map_err(|e| format!("启动 RustDesk 失败: {e}"))?;
-        // 2026-10-17 修复（老8 报「点了/对方接受/远程窗口没出来」）：控制端**绝不可**无差别隐藏
-        // X8Assist 窗口。原 hide_assist_windows_retried() 在拉起后 6s 内把进程名下所有可见窗口
-        // SW_HIDE —— 局域网/同公司网络打洞快，远程桌面「会话窗口」常在 6s 内弹出即被永久藏死，
-        // 用户眼前只剩邦信、看不到对方屏幕（被控端那支保留隐藏，彼时还没有会话窗口）。
-        // 连接管理器窗口（--cm）在密码已就绪机器上已由 ensure_hide_cm()（approve-mode=password）
-        // 从配置层压掉，无需靠循环藏；会话窗口必须可见 —— 故此处不调 hide。
-        Ok(())
-    } else if target.starts_with("rustdesk://") {
-        open_external(&target).map_err(|e| format!("拉起协议失败: {e}"))?;
-        Ok(())
-    } else {
-        Err("无效的 RustDesk 目标".into())
-    }
-    })
-    .await
-    .map_err(|e| format!("远程协助拉起线程异常：{e}"))?
+async fn open_rustdesk(_app: tauri::AppHandle, _target: String, _password: Option<String>) -> Result<(), String> {
+    Err("远程协助暂不支持 macOS/Linux".into())
 }
 
 /// 2026-10-15 老8 要求：结束远程协助时把托盘里的 RustDesk 一并关掉 —— 被控端 --tray
@@ -2269,12 +2177,7 @@ async fn open_rustdesk(app: tauri::AppHandle, target: String, password: Option<S
 /// 杀不到，服务化常驻场景不受影响。
 /// 2026-10-16：async —— 内部 taskkill 阻塞调用移出主线程（同上）。
 #[tauri::command]
-async fn close_rustdesk() {
-    // 2026-10-24 P1-RS-3：taskkill/pkill .output() 阻塞，移出 tokio worker。
-    tauri::async_runtime::spawn_blocking(kill_rustdesk_procs)
-        .await
-        .ok();
-}
+async fn close_rustdesk() {}
 
 /// 2026-10-16 老8 定「不用时就都 kill」：空闲回收。
 /// 本机 X8Assist 已按需启动、但**当前没有任何远程会话连接**时，全部结束（省资源、不留残进程）。
@@ -2284,40 +2187,7 @@ async fn close_rustdesk() {
 /// 用 tasklist/netstat 而非 Win32 API，避免额外依赖；只按 ASCII 字段解析，
 /// 中文系统 GBK 行内汉字不影响（状态列 "ESTABLISHED" 恒为英文）。
 #[tauri::command]
-async fn assist_idle_reap() -> bool {
-    // 2026-10-24 P1-RS-4：tasklist/netstat/taskkill（及非 Win 的 pgrep/lsof/ss/pkill）全 .output() 阻塞，
-    // 直跑 async 体占死 tokio worker。整段移入 spawn_blocking。
-    tauri::async_runtime::spawn_blocking(move || {
-    #[cfg(not(windows))]
-    {
-        // mac/linux（2026-10-16 补平台缺口）：与 Windows 同判据 —— 进程在、但没有
-        // 「真正的会话」连接（远端端口全是 hbbs/hbbr 的 21116/21117）就回收。
-        // 取不到网络信息时 unix_has_live_session 返回 true → 宁可不回收（防误杀）。
-        if !unix_rustdesk_running() {
-            return false; // 本来就没进程 → 无需回收
-        }
-        if unix_has_live_session() {
-            return false; // 会话进行中 → 绝不动
-        }
-        kill_rustdesk_procs();
-        true
-    }
-    #[cfg(windows)]
-    {
-        let pids = assist_pids();
-        if pids.is_empty() {
-            return false; // 本来就没进程 → 无需回收
-        }
-        if assist_has_live_session(&pids) {
-            return false; // 会话进行中 → 绝不动
-        }
-        kill_rustdesk_procs();
-        true
-    }
-    })
-    .await
-    .unwrap_or(false)
-}
+async fn assist_idle_reap() -> bool { false }
 
 /// 本机 X8Assist 进程 PID 列表（tasklist CSV 行：`"X8Assist.exe","11664",...`）
 #[cfg(windows)]
