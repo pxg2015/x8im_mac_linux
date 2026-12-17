@@ -34,11 +34,11 @@ on:
       notarize:
         description: "提交 Apple 公证并等待（true）。false = 跳过公证，直接出未公证的签名包"
         type: boolean
-        default: true
+        default: false
       sign:
-        description: "是否用 Developer ID 签名。🔴 2026-11-16 证书已被 Apple 吊销，恢复前必须设 false"
+        description: "是否用 Developer ID 签名。🔴 2026-11-16 证书已被吊销，恢复前必须保持 false（默认 ad-hoc/未签名）"
         type: boolean
-        default: true
+        default: false
   push:
     tags: ["v*"]
 
@@ -81,7 +81,7 @@ jobs:
       # 🔴 2026-11-16 起增加手动 sign=false：Developer ID 证书已被 Apple 吊销，
       # 吊销期间 codesign 必然失败（"certificate has been revoked"），
       # 只能用 sign=false 出未签名包来验证代码与「吊销整改回归断言」。
-      HAS_SIGNING: ${{ (inputs.sign == false) && '0' || (secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_SIGNING_IDENTITY != '' && '1' || '0') }}
+      HAS_SIGNING: ${{ (github.event_name == 'workflow_dispatch' && inputs.sign == true && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_SIGNING_IDENTITY != '' && '1' || '0') }}
     steps:
       - uses: actions/checkout@v4
 
