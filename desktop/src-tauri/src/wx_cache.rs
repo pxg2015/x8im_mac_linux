@@ -147,7 +147,7 @@ pub fn conversations(app: &AppHandle, limit: i64) -> Result<Vec<WxConversation>,
     // wx_customers 由插件建表；插件还没起过时表可能不存在，动态拼 join 避免整条 SQL 报错。
     let has_cust = has_table(&c, "wx_customers");
     let join_cust = if has_cust {
-        " LEFT JOIN wx_customers cc ON cc.wxid = m.talker"
+        " LEFT JOIN wx_customers cc ON cc.wxid = x.talker"
     } else {
         ""
     };
@@ -156,26 +156,57 @@ pub fn conversations(app: &AppHandle, limit: i64) -> Result<Vec<WxConversation>,
     } else {
         "''"
     };
+    // wx_follow：有关注名单 → 只显示已关注会话 + 空群（关注了但还没消息）
+    //            无关注名单（老用户）→ 保持原行为显示全部
+    let has_follow = has_table(&c, "wx_follow");
+    let sub_sql = if has_follow {
+        r#"(
+            SELECT m.talker,
+                   COALESCE(NULLIF(ct.remark,''), NULLIF(ct.display_name,''),
+                            NULLIF(ct.nick_name,''), m.talker) AS nm,
+                   COALESCE(ct.is_group,0) AS is_group,
+                   MAX(m.create_time) AS last_at,
+                   COUNT(*) AS cnt,
+                   COALESCE(MAX(ct.avatar_url),'') AS avatar
+              FROM wx_messages m
+              INNER JOIN wx_follow f ON f.wxid = m.talker
+              LEFT JOIN wx_contacts ct ON ct.wxid = m.talker
+             GROUP BY m.talker
+             UNION
+            SELECT f.wxid AS talker,
+                   COALESCE(NULLIF(ct.remark,''), NULLIF(ct.display_name,''),
+                            NULLIF(ct.nick_name,''), f.wxid) AS nm,
+                   COALESCE(ct.is_group,0) AS is_group,
+                   0 AS last_at,
+                   0 AS cnt,
+                   COALESCE(ct.avatar_url,'') AS avatar
+              FROM wx_follow f
+              LEFT JOIN wx_messages m ON m.talker = f.wxid
+              LEFT JOIN wx_contacts ct ON ct.wxid = f.wxid
+             WHERE m.talker IS NULL
+        )"#.to_string()
+    } else {
+        r#"SELECT m.talker,
+                   COALESCE(NULLIF(ct.remark,''), NULLIF(ct.display_name,''),
+                            NULLIF(ct.nick_name,''), m.talker) AS nm,
+                   COALESCE(ct.is_group,0) AS is_group,
+                   MAX(m.create_time) AS last_at,
+                   COUNT(*) AS cnt,
+                   COALESCE(MAX(ct.avatar_url),'') AS avatar
+              FROM wx_messages m
+              LEFT JOIN wx_contacts ct ON ct.wxid = m.talker
+             GROUP BY m.talker"#.to_string()
+    };
     let sql = format!(
-        // 2026-11-10 修正：wx_contacts 没有 customer_name 列（只有 alias/nick_name/remark/
-        // display_name），原来写 ct.customer_name 会让整条 SQL 报错 → 前端 catch 吞掉 →
-        // 会话列表永远空。备注优先级：remark(自己起的备注) > display_name(插件算好的显示名) > nick_name(微信昵称)。
-        // 2026-11-10：末列补头像 URL，前端有图出图、无图回落首字色块。
-        "SELECT m.talker,
-                COALESCE(NULLIF(ct.remark,''), NULLIF(ct.display_name,''),
-                         NULLIF(ct.nick_name,''), m.talker) AS nm,
-                COALESCE(ct.is_group,0) AS is_group,
-                {cust_col} AS customer,
-                MAX(m.create_time) AS last_at,
-                COUNT(*) AS cnt,
-                COALESCE(MAX(ct.avatar_url),'') AS avatar
-           FROM wx_messages m
-           LEFT JOIN wx_contacts ct ON ct.wxid = m.talker
+        "SELECT x.talker, x.nm, x.is_group, {cust_col} AS customer,
+                x.last_at, x.cnt, x.avatar
+           FROM ({sub_sql}) x
+           LEFT JOIN wx_contacts c2 ON c2.wxid = x.talker
            {join_cust}
-          GROUP BY m.talker
-          ORDER BY last_at DESC
+          ORDER BY x.last_at DESC
           LIMIT {lim}",
         cust_col = cust_col,
+        sub_sql = sub_sql,
         join_cust = join_cust,
         lim = lim,
     );
