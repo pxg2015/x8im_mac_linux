@@ -250,21 +250,45 @@ fn emit_stage(app: &tauri::AppHandle, stage: &str, got: u64, total: u64, err: &s
 // ---------------------------------------------------------------------------
 
 /// 返回 `true` = 发现新版并进入 `available`（已 emit `x8-upd-ask`）。
+/// 构造升级器：禁用系统代理。
+/// 2026-12-21：macOS 上开着系统代理/代理软件时，reqwest 的 check/download 会卡在代理上
+/// 且无超时，导致 BUSY 永久占用、升级无任何反应；升级直连我们自己的服务器即可。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn build_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    app.updater_builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("初始化升级组件失败: {e}"))
+}
+
+/// 带硬超时的 check：底层 reqwest 若卡在同步阻塞调用里，tokio timeout 无法打断，
+/// 因此在独立线程里跑 check，调用方最多等 secs+5 秒一定返回。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_with_timeout(
+    app: &tauri::AppHandle,
+    secs: u64,
+) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    let updater = build_updater(app)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = tauri::async_runtime::block_on(tokio::time::timeout(
+            std::time::Duration::from_secs(secs),
+            updater.check(),
+        ));
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(secs + 5)) {
+        Ok(Ok(Ok(v))) => Ok(v),
+        Ok(Ok(Err(e))) => Err(format!("检查更新失败: {e}")),
+        Ok(Err(_)) => Err(format!("检查更新超时（{secs} 秒无响应）")),
+        Err(_) => Err(format!("检查更新超时（{secs} 秒无响应）")),
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn probe(app: &tauri::AppHandle) -> Result<bool, String> {
-    use tauri_plugin_updater::UpdaterExt;
-
-    let updater = app
-        .updater()
-        .map_err(|e| format!("初始化升级组件失败: {e}"))?;
-    // 2026-12-17：check 加 20s 超时，避免网络卡住让调度线程永久挂死
-    let found = match tauri::async_runtime::block_on(tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        updater.check(),
-    )) {
-        Err(_) => return Err("检查更新超时（20 秒无响应）".to_string()),
-        Ok(r) => r.map_err(|e| format!("检查更新失败: {e}"))?,
-    };
+    let found = check_with_timeout(app, 20)?;
     let cur = app.package_info().version.to_string();
     let Some(update) = found else {
         // 回到 idle：之前提示过的版本已经装上了（或服务器收回），前端据此收起确认条
@@ -321,18 +345,11 @@ fn probe(app: &tauri::AppHandle) -> Result<bool, String> {
 /// 返回安装成功的版本号；`"no-update"` = 复查时已无新版（服务器刚对齐）。
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_install(app: &tauri::AppHandle) -> Result<String, String> {
-    use tauri_plugin_updater::UpdaterExt;
-
-    let updater = app
-        .updater()
-        .map_err(|e| format!("初始化升级组件失败: {e}"))?;
     let cur = app.package_info().version.to_string();
-    let found = match tauri::async_runtime::block_on(tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        updater.check(),
-    )) {
-        Err(_) => {
-            let msg = "检查更新超时（20 秒无响应）".to_string();
+    let found = match check_with_timeout(app, 20) {
+        Ok(v) => v,
+        Err(msg) => {
+            // 2026-12-21：所有错误都必须回写 failed + emit + 日志，禁止静默 return
             st_set(|s| {
                 s.stage = "failed".to_string();
                 s.err = msg.clone();
@@ -341,7 +358,6 @@ fn run_install(app: &tauri::AppHandle) -> Result<String, String> {
             mac_log(&format!("[upd] {msg}"));
             return Err(msg);
         }
-        Ok(r) => r.map_err(|e| format!("检查更新失败: {e}"))?,
     };
     let Some(update) = found else {
         st_set(|s| {
