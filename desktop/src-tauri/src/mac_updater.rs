@@ -382,34 +382,45 @@ fn run_install(app: &tauri::AppHandle) -> Result<String, String> {
     // 验签不过直接失败、绝不碰现有 app；安装时 APFS 走 renamex_np 原子交换，
     // 目标目录不可写则插件自己用 AppleScript 请求管理员授权（**这就是那个密码框**，
     // 现在只有用户点过「立即升级」才会走到）。
-    let res = tauri::async_runtime::block_on(update.download_and_install(
-        move |chunk, len| {
-            got += chunk as u64;
-            if let Some(l) = len {
-                total = l;
-            }
-            // 进度：400ms 闸门，避免每 chunk 都抢状态锁（几百次/秒）
-            let now = now_millis();
-            if now.saturating_sub(last_emit) >= 400 || (total > 0 && got >= total) {
-                last_emit = now;
-                st_set(|s| {
-                    s.got = got;
-                    s.total = total;
-                });
-                emit_stage(&a_chunk, "downloading", got, total, "");
-                if now.saturating_sub(last_logged) >= 4000 {
-                    last_logged = now;
-                    mac_log(&format!("[upd] 下载进度 {got}/{total}"));
+    // 2026-12-21：下载阶段单独加 15 分钟总超时（插件默认无超时，网络卡住会让本线程
+    // 永久挂死、BUSY 永远不放，之后所有「一键升级」都只能拿到 busy）。安装阶段可能
+    // 等待用户在系统授权窗输密码，不设超时。
+    let dl = tauri::async_runtime::block_on(tokio::time::timeout(
+        std::time::Duration::from_secs(900),
+        update.download(
+            move |chunk, len| {
+                got += chunk as u64;
+                if let Some(l) = len {
+                    total = l;
                 }
-            }
-        },
-        move || {
-            // 下载完成 → 进入安装（这一步可能弹系统授权窗，前端文案会提示输密码）
-            st_set(|s| s.stage = "installing".to_string());
-            emit_stage(&a_done, "downloaded", 0, 0, "");
-            mac_log("[upd] 下载完成，开始安装");
-        },
+                // 进度：400ms 闸门，避免每 chunk 都抢状态锁（几百次/秒）
+                let now = now_millis();
+                if now.saturating_sub(last_emit) >= 400 || (total > 0 && got >= total) {
+                    last_emit = now;
+                    st_set(|s| {
+                        s.got = got;
+                        s.total = total;
+                    });
+                    emit_stage(&a_chunk, "downloading", got, total, "");
+                    if now.saturating_sub(last_logged) >= 4000 {
+                        last_logged = now;
+                        mac_log(&format!("[upd] 下载进度 {got}/{total}"));
+                    }
+                }
+            },
+            move || {
+                // 下载完成 → 进入安装（这一步可能弹系统授权窗，前端文案会提示输密码）
+                st_set(|s| s.stage = "installing".to_string());
+                emit_stage(&a_done, "downloaded", 0, 0, "");
+                mac_log("[upd] 下载完成，开始安装");
+            },
+        ),
     ));
+    let res: Result<(), String> = match dl {
+        Err(_) => Err("下载超时（15 分钟无响应）".to_string()),
+        Ok(Err(e)) => Err(format!("下载失败: {e}")),
+        Ok(Ok(bytes)) => update.install(bytes).map_err(|e| format!("安装失败: {e}")),
+    };
 
     match res {
         Ok(()) => {
@@ -523,17 +534,30 @@ pub fn mac_self_update(app: tauri::AppHandle) -> Result<String, String> {
     // ⚠️ 必须显式指定返回类型 ()：闭包尾是 exit 分支（类型 !），Rust 2024 起 never-type
     //    fallback 不再默认成 ()，不写就会报 dependency_on_unit_never_type_fallback。
     std::thread::spawn::<_, ()>(move || {
-        match run_install(&handle) {
-            Ok(ver) if ver != "no-update" => {
+        // 2026-12-21：用 catch_unwind 兜底，线程即使 panic 也一定释放 BUSY，
+        // 避免客户端从此所有「一键升级」都返回 busy 直到重启。
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_install(&handle)));
+        match r {
+            Ok(Ok(ver)) if ver != "no-update" => {
                 // 已装上新版本 → 重启（进程即将退出，busy 不用复位）
                 restart_app();
             }
-            Ok(_) => {
+            Ok(Ok(_)) => {
                 BUSY.store(false, Ordering::SeqCst);
             }
-            Err(_e) => {
+            Ok(Err(_e)) => {
                 // 失败原因已写进状态并 emit，前端 updFloatShow('failed') 会显示；
                 // 这里只需放开 BUSY，允许用户重试。
+                BUSY.store(false, Ordering::SeqCst);
+            }
+            Err(_) => {
+                let msg = "升级线程异常中断".to_string();
+                st_set(|s| {
+                    s.stage = "failed".to_string();
+                    s.err = msg.clone();
+                });
+                emit_stage(&handle, "failed", 0, 0, &msg);
+                mac_log("[upd] 升级线程 panic，已释放 BUSY");
                 BUSY.store(false, Ordering::SeqCst);
             }
         }
