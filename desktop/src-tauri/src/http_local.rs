@@ -116,7 +116,11 @@ fn pct_decode(s: &str) -> String {
 }
 
 fn save_http_cors(origin: &str) -> String {
-    let allow = if crate::server_config::origin_allowed(origin) {
+    let allow = if origin.contains("im.x8fde.com")
+        || origin.contains("tauri.localhost")
+        || origin.contains("localhost")
+        || origin.is_empty()
+    {
         if origin.is_empty() { "*".to_string() } else { origin.to_string() }
     } else {
         "null".to_string()
@@ -199,7 +203,11 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
     }
 
     let cors = save_http_cors(&origin);
-    if crate::server_config::origin_allowed(&origin) {
+    if origin.contains("im.x8fde.com")
+        || origin.contains("tauri.localhost")
+        || origin.contains("localhost")
+        || origin.is_empty()
+    {
         // 放行
     } else {
         return save_http_reply(&mut s, 403, &cors, "{\"ok\":false,\"error\":\"bad_origin\"}");
@@ -783,6 +791,7 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
             f.flush()?;
             Ok(written)
         })();
+        let nbytes = write_res.as_ref().copied().unwrap_or(0);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
             let body = serde_json::json!({ "ok": false, "error": format!("写入失败：{}", e) }).to_string();
@@ -823,7 +832,7 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
         #[cfg(target_os = "macos")]
         {
             saveas_log(&format!(
-                "recv name={safe} ext={ext} bytes={written} dir={}",
+                "recv name={safe} ext={ext} bytes={nbytes} dir={}",
                 dir.to_string_lossy()
             ));
             // AppKit 硬性要求面板在主线程创建 → 投到主线程弹，HTTP 线程在这里等结果。
