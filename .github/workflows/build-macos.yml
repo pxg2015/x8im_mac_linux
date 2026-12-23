@@ -56,7 +56,7 @@ jobs:
     # 实测 macos-14=cancelled / macos-15=success / macos-latest=success。
     # 固定 macos-15（arm64）而非 macos-latest：latest 现已指向 macos-26，
     # Xcode 跨度更大；两个 target 仍都在 arm64 机器上（x86_64 走交叉编译）。
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 150
     defaults:
       run:
