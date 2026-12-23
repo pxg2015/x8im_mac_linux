@@ -70,6 +70,9 @@
   <dict>
     <key>NSAllowsLocalNetworking</key>
     <true/>
+    <!-- WKWebView 自身请求（fetch 127.0.0.1）独立受 ATS 约束，补这一键避免部分 macOS 版本静默拦本地回环；URLSession 仍保持 HTTPS 强制。 -->
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
   </dict>
 </dict>
 </plist>
