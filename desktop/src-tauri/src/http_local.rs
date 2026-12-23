@@ -116,11 +116,7 @@ fn pct_decode(s: &str) -> String {
 }
 
 fn save_http_cors(origin: &str) -> String {
-    let allow = if origin.contains("im.x8fde.com")
-        || origin.contains("tauri.localhost")
-        || origin.contains("localhost")
-        || origin.is_empty()
-    {
+    let allow = if crate::server_config::origin_allowed(origin) {
         if origin.is_empty() { "*".to_string() } else { origin.to_string() }
     } else {
         "null".to_string()
@@ -203,11 +199,7 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
     }
 
     let cors = save_http_cors(&origin);
-    if origin.contains("im.x8fde.com")
-        || origin.contains("tauri.localhost")
-        || origin.contains("localhost")
-        || origin.is_empty()
-    {
+    if crate::server_config::origin_allowed(&origin) {
         // 放行
     } else {
         return save_http_reply(&mut s, 403, &cors, "{\"ok\":false,\"error\":\"bad_origin\"}");
@@ -703,6 +695,30 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
         return save_http_reply(&mut s, 200, &cors, &body);
     }
 
+    /// macOS「另存为」诊断日志（与 mac_updater 同目录，便于定位 ATS / 主线程弹窗失败）
+    #[cfg(target_os = "macos")]
+    fn saveas_log(msg: &str) {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = format!("[{secs}] [saveas] {msg}\n");
+        eprintln!("{line}");
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = std::path::PathBuf::from(home).join("Library/Logs/BangXin");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("update.log"))
+                {
+                    let _ = f.write_all(line.as_bytes());
+                }
+            }
+        }
+    }
+
     // POST /saveas?name=<建议文件名>&ext=<扩展名> —— 弹系统「另存为」对话框后落盘
     // 2026-11-18（图片查看器）：为什么必须走 Rust：
     //   WebView2 不支持 showSaveFilePicker（原因同 /pick 的注释），系统另存为只能靠原生对话框；
@@ -806,34 +822,55 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
         }
         #[cfg(target_os = "macos")]
         {
+            saveas_log(&format!(
+                "recv name={safe} ext={ext} bytes={written} dir={}",
+                dir.to_string_lossy()
+            ));
             // AppKit 硬性要求面板在主线程创建 → 投到主线程弹，HTTP 线程在这里等结果。
+            // 与 /pick 的 NSOpenPanel 同一套（mac_pick.rs），进程内 objc2，不走 shell。
             let app2 = app.clone();
             let safe2 = safe.clone();
             let ext2 = ext.clone();
             let dir2 = dir.to_string_lossy().to_string();
-            let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Option<String>, String>>();
             let dispatched = app2.run_on_main_thread(move || {
-                let _ = tx.send(crate::mac_pick::pick_save_path(&safe2, &ext2, &dir2));
+                // catch_unwind：NSSavePanel 若在某些系统上 panic，也必须回传错误，
+                // 不能让 HTTP 线程白等 10 分钟（2026-12-23）。
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::mac_pick::pick_save_path(&safe2, &ext2, &dir2)
+                }));
+                let _ = tx.send(match r {
+                    Ok(v) => Ok(v),
+                    Err(_) => Err("pick_panic".to_string()),
+                });
             });
             if dispatched.is_err() {
+                saveas_log("run_on_main_thread failed -> pick_dispatch_failed");
                 let _ = std::fs::remove_file(&tmp);
                 return save_http_reply(
-                    &mut s, 200, &cors,
+                    &mut s,
+                    200,
+                    &cors,
                     "{\"ok\":false,\"error\":\"pick_dispatch_failed\"}",
                 );
             }
+            // 用户可能挑很久 → 10 分钟上限
             let picked = match rx.recv_timeout(std::time::Duration::from_secs(600)) {
                 Ok(v) => v,
                 Err(_) => {
+                    saveas_log("pick_timeout (600s)");
                     let _ = std::fs::remove_file(&tmp);
                     return save_http_reply(
-                        &mut s, 200, &cors,
+                        &mut s,
+                        200,
+                        &cors,
                         "{\"ok\":false,\"error\":\"pick_timeout\"}",
                     );
                 }
             };
             match picked {
-                Some(p) => {
+                Ok(Some(p)) => {
+                    saveas_log(&format!("picked={p}"));
                     let target = std::path::PathBuf::from(&p);
                     if let Some(par) = target.parent() {
                         let _ = std::fs::create_dir_all(par);
@@ -843,6 +880,7 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
                         moved = std::fs::copy(&tmp, &target).is_ok();
                     }
                     let _ = std::fs::remove_file(&tmp);
+                    saveas_log(&format!("moved={moved}"));
                     if !moved {
                         let body = serde_json::json!({ "ok": false, "error": "无法写入所选位置" }).to_string();
                         return save_http_reply(&mut s, 500, &cors, &body);
@@ -850,9 +888,16 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
                     let body = serde_json::json!({ "ok": true, "path": p, "cancelled": false }).to_string();
                     return save_http_reply(&mut s, 200, &cors, &body);
                 }
-                None => {
+                Ok(None) => {
+                    saveas_log("cancelled");
                     let _ = std::fs::remove_file(&tmp);
                     let body = serde_json::json!({ "ok": false, "error": "cancelled", "cancelled": true }).to_string();
+                    return save_http_reply(&mut s, 200, &cors, &body);
+                }
+                Err(e) => {
+                    saveas_log(&format!("pick error={e}"));
+                    let _ = std::fs::remove_file(&tmp);
+                    let body = serde_json::json!({ "ok": false, "error": e }).to_string();
                     return save_http_reply(&mut s, 200, &cors, &body);
                 }
             }
@@ -1091,3 +1136,10 @@ fn pick_save_path(suggest_name: &str, ext: &str, init_dir: &str) -> Option<Strin
     }
     None
 }
+
+// ============================================================================
+// macOS「另存为」对话框（2026-12-23）
+// ----------------------------------------------------------------------------
+// macOS「另存为」NSSavePanel 实现见 src/mac_pick.rs::pick_save_path。
+// 这里只留 /saveas 路由的平台分支（见上方 #[cfg(target_os = "macos")]）。
+// ============================================================================
