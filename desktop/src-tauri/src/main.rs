@@ -35,32 +35,10 @@ mod upd_ui;
 // 未配置 X8_LOCAL_ASSETS_DIR 且 resource_dir()/app-assets 不存在时整个模块不激活。
 #[cfg(windows)]
 mod local_assets;
-
-/// 🔴 2026-11-16 Apple 吊销整改：mac 本地微信读取向导的**桩实现**。
-/// 原 `mac_wx_setup.rs`（重签 WeChat.app / 注入 get-task-allow / lldb attach 取库密钥 /
-/// 恢复原签名）已整体停用，文件留在 `_internal_wxlocal/` 以备申诉后复审。
-/// 这 4 个命令名保持注册，是为了让前端 `useWxMsg.js` 的探测有确定返回值（恒 unsupported），
-/// 而不是 `command not found`；前端据此永不弹向导。
-mod mac_wx_setup {
-    use serde_json::Value;
-    #[tauri::command]
-    pub fn wx_setup_state() -> Value {
-        serde_json::json!({ "supported": false, "reason": "当前版本未包含本地微信读取能力" })
-    }
-    #[tauri::command]
-    pub fn wx_setup_run() -> Value {
-        serde_json::json!({ "ok": false, "err": "当前版本未包含本地微信读取能力" })
-    }
-    #[tauri::command]
-    pub fn wx_restore_wechat() -> Value {
-        serde_json::json!({ "ok": false, "err": "当前版本未包含本地微信读取能力" })
-    }
-    #[tauri::command]
-    pub fn wx_wechat_relogin() -> Value {
-        serde_json::json!({ "ok": false, "err": "当前版本未包含本地微信读取能力" })
-    }
-}
-
+// 2026-12-16 前端产物本机热更：后台落一份 /app/ 到 app_local_data_dir/fe/<ver>，
+// local_assets 从该目录响应；改前端仍只发 web、不发壳。X8_FE_LOCAL=0 可整体回滚。
+#[cfg(windows)]
+mod fe_update;
 mod p2p_sidecar;
 mod mail;   // 2026-11-07 内置邮件（Rust 原生 IMAP/SMTP，方案 A）
 mod mail_cache; // 2026-11-08 客户端 SQLite 邮件缓存（清单/正文秒开）
@@ -70,6 +48,7 @@ mod wx_cache;   // 2026-11-10 本地微信消息库（mail.db 的 wx_* 表，客
 mod signing;    // 2026-11-10 组件包三端共用验签（minisign，与 updater 同一把公钥）
 mod wx_updater; // 2026-11-10 wxgo 组件自动下载 / 自动更新 / 编译时间上报
 mod ipc_probe;  // 2026-11-16 IPC 卡死定性探针（双 ping + ENTER/EXIT 埋点，只观测不改业务）
+mod server_config; // 商业化域名配置：server.json / X8_SERVER，所有入口/升级/回调统一派生
 
 // 非 Windows：mac/linux 的升级走「下载新包手动装 / 系统包管理器」，
 // 不参与这套 Windows 自主升级状态机（它依赖 schtasks / NSIS / Win32 原生窗）。
@@ -104,6 +83,81 @@ mod mac_updater;
 /// 详见 mac_pick.rs 头部。Windows 侧不需要 → 整模块只在 mac 编译。
 #[cfg(target_os = "macos")]
 mod mac_pick;
+
+/// macOS「另存为」原生 IPC 通道（2026-12-23）：
+/// 本地回环 HTTP（47615..47624）在部分 Mac 上不可达（ATS / 安全软件 / WKWebView 网络进程隔离），
+/// 导致 /saveas 从未被请求到，前端只能静默塞 downfiles。这里走 Tauri 原生 IPC（Mac 上已实测可用），
+/// 由 Rust 在主线程弹 NSSavePanel，再把前端已落好的临时文件移到用户选的路径。
+/// 四处同步：本定义 / generate_handler! / build.rs 命令名单 / capabilities/remote.json。
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn mac_save_as(
+    app: tauri::AppHandle,
+    src: String,
+    name: String,
+    ext: String,
+) -> Result<serde_json::Value, String> {
+    let src_path = std::path::PathBuf::from(&src);
+    if !src_path.is_file() {
+        return Ok(serde_json::json!({ "ok": false, "error": "src_missing" }));
+    }
+    let dir = src_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Option<String>, String>>();
+    let dispatched = app.run_on_main_thread(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::mac_pick::pick_save_path(&name, &ext, &dir)
+        }));
+        let _ = tx.send(match r {
+            Ok(v) => Ok(v),
+            Err(_) => Err("pick_panic".to_string()),
+        });
+    });
+    if dispatched.is_err() {
+        return Ok(serde_json::json!({ "ok": false, "error": "pick_dispatch_failed" }));
+    }
+    // 用户可能挑很久 → 600s；spawn_blocking 避免阻塞 tokio 运行时
+    let picked = match tokio::task::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(600))
+    })
+    .await
+    {
+        Ok(Ok(Ok(Some(p)))) => p,
+        Ok(Ok(Ok(None))) => {
+            return Ok(serde_json::json!({
+                "ok": false, "cancelled": true, "error": "cancelled"
+            }))
+        }
+        Ok(Ok(Err(e))) => return Ok(serde_json::json!({ "ok": false, "error": e })),
+        _ => return Ok(serde_json::json!({ "ok": false, "error": "pick_timeout" })),
+    };
+    let target = std::path::PathBuf::from(&picked);
+    if let Some(par) = target.parent() {
+        let _ = std::fs::create_dir_all(par);
+    }
+    let mut moved = std::fs::rename(&src_path, &target).is_ok();
+    if !moved {
+        moved = std::fs::copy(&src_path, &target).is_ok();
+    }
+    if !moved {
+        return Ok(serde_json::json!({ "ok": false, "error": "无法写入所选位置" }));
+    }
+    let _ = std::fs::remove_file(&src_path);
+    Ok(serde_json::json!({ "ok": true, "path": picked }))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+async fn mac_save_as(
+    _app: tauri::AppHandle,
+    _src: String,
+    _name: String,
+    _ext: String,
+) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({ "ok": false, "error": "saveas_unsupported" }))
+}
 
 /// 远程协助组件（RustDesk/X8Assist）可执行文件路径。
 ///
@@ -341,8 +395,12 @@ fn installed_assist_path() -> Option<std::path::PathBuf> {
 /// `Command::output()` 会阻塞到子进程结束（起 X8Assist 取 ID 常需数秒），
 /// 主线程被占死 → 整窗「未响应」（实测踩过）。async 后落到运行时线程池。
 #[tauri::command]
-async fn get_rustdesk_id(_app: tauri::AppHandle) -> Result<String, String> {
-    Err("远程协助暂不支持 macOS/Linux".into())
+async fn get_rustdesk_id(app: tauri::AppHandle) -> Result<String, String> {
+    // 2026-10-24 P1-RS-1：rustdesk_get_id 保持同步 fn，但它是阻塞子进程等待（Command::output），
+    // 在 async 命令里直调会占死 tokio worker —— 调用处用 spawn_blocking 包住（与 download_file 同款）。
+    tauri::async_runtime::spawn_blocking(move || rustdesk_get_id(&app))
+        .await
+        .map_err(|e| format!("取 RustDesk ID 线程异常：{e}"))?
 }
 
 /// 2026-10-15 老8 点头：远程协助统一走自建 RustDesk 服务器（地址见构建期注入的 RD_SERVER，
@@ -507,7 +565,9 @@ fn ensure_rustdesk_server_config() -> Result<(), String> {
 /// 本命令只做幂等写盘（一致时不动文件、不杀进程、不弹任何系统授权），可安全地在登录链路调用。
 #[tauri::command]
 async fn ensure_assist_server() -> Result<(), String> {
-    Err("远程协助暂不支持 macOS/Linux".into())
+    tauri::async_runtime::spawn_blocking(ensure_rustdesk_server_config)
+        .await
+        .map_err(|e| format!("远程协助配置线程异常：{e}"))?
 }
 
 fn rustdesk_get_id(app: &tauri::AppHandle) -> Result<String, String> {
@@ -880,12 +940,49 @@ fn macos_cached_exe() -> Option<std::path::PathBuf> {
     macos_bundle_exe(&dir.join("RustDesk.app"))
 }
 
-// 🔴 2026-11-16 Apple 吊销整改 B：已删除 macos_clear_bundle_quarantine() 与 RD_REPAIR_SH。
-// 理由：两者都会执行 `xattr -dr com.apple.quarantine`，其中 RD_REPAIR_SH 还是经
-// 「with administrator privileges」提权后执行 —— 在 Apple 公证扫描器眼里等同于
-// Gatekeeper bypass + 提权改系统目录，是本次账号被吊销的直接触发项之一。
-// 我们自己的包经 Developer ID 签名 + 公证后不需要剥隔离标记；直接 exec 也不经过
-// LaunchServices 的隔离检查，删除后不影响远程协助主链路。
+/// mac：尽力清掉**资源包内那份** bundle 的 quarantine（无提权、失败静默）。
+///
+/// 为什么还要清：dmg 下载会把 `com.apple.quarantine` 带给包内所有文件，
+/// Tauri 资源目录里那份 `bin/mac/RustDesk.app` 因此一直带隔离标记。
+/// 主链路已改为不启动它（见 assist_exe），但 `--get-id` 等 CLI 仍会 exec 它；
+/// 万一哪天有路径以 GUI 方式拉起，就会重演「RustDesk 已损坏」。
+/// 清不掉（属主是 root）也无所谓 —— 直接 exec 不走 Gatekeeper。
+#[cfg(target_os = "macos")]
+fn macos_clear_bundle_quarantine(exe: &std::path::Path) {
+    if let Some(bundle) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(bundle)
+            .output();
+    }
+}
+
+/// mac：修复被打包管线弄坏的 RustDesk.app 框架符号链接时用的脚本（写入 /tmp 后由
+/// 提权 osascript 调用）。内容对应 `甘/repair-rustdesk-bundle.sh` 已实测的逻辑。
+#[cfg(target_os = "macos")]
+const RD_REPAIR_SH: &str = r#"#!/bin/bash
+# 修复被打包管线弄坏的 RustDesk.app 框架符号链接（2026-10-18 甘真机根因）
+set -u
+B="$1"
+FW="$B/Contents/Frameworks"
+for f in "$FW"/*.framework; do
+  [ -d "$f/Versions/A" ] || continue
+  if [ ! -L "$f/Versions/Current" ]; then
+    [ -e "$f/Versions/Current" ] && rm -rf "$f/Versions/Current"
+    ln -s A "$f/Versions/Current"
+  fi
+  for e in "$f/Versions/A"/*; do
+    [ -e "$e" ] || continue
+    n=$(basename "$e")
+    [ "$n" = "Versions" ] && continue
+    if [ -L "$f/$n" ]; then :
+    elif [ -e "$f/$n" ]; then rm -rf "$f/$n"; ln -s "Versions/Current/$n" "$f/$n"
+    else ln -s "Versions/Current/$n" "$f/$n"; fi
+  done
+done
+/usr/bin/xattr -dr com.apple.quarantine "$B" 2>/dev/null
+/usr/bin/codesign --force --deep --sign - "$B" 2>&1 | grep -v '^$' || true
+"#;
 
 /// mac：检查某 RustDesk.app 的框架符号链接是否完好（纯只读、不提权）。
 ///
@@ -928,46 +1025,129 @@ fn macos_bundle_symlinks_ok(bundle: &std::path::Path) -> bool {
     true
 }
 
-// 🔴 2026-11-16 Apple 吊销整改 C：已删除 macos_repair_bundle_symlinks()。
-// 它是 RD_REPAIR_SH 的唯一调用方（写 /tmp 脚本 → osascript 提权 bash 执行 →
-// 重签 /Applications 下的第三方 app），属同一处提权改造，一并移除。
+/// mac：提权修复某 RustDesk.app 被打包管线弄坏的框架符号链接结构
+/// （重建 `Versions/Current -> A` 与根级符号链接，清 quarantine，ad-hoc 重签）。
+/// 仅当 `macos_bundle_symlinks_ok` 返回 false 时才调用 —— 健康包不会被打扰。
+#[cfg(target_os = "macos")]
+fn macos_repair_bundle_symlinks(bundle: &std::path::Path) -> Result<(), String> {
+    let script_path = std::path::Path::new("/tmp/x8_repair_rd.sh");
+    if !script_path.exists() {
+        std::fs::write(script_path, RD_REPAIR_SH)
+            .map_err(|e| format!("写入修复脚本失败: {e}"))?;
+    }
+    let b = bundle.to_string_lossy().to_string();
+    let script = format!(
+        "do shell script \"bash '{}' '{}'\" with administrator privileges",
+        script_path.to_string_lossy(),
+        b
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("提权修复框架符号链接失败: {e}"))?;
+    if !out.status.success() {
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if se.contains("-128") || se.to_lowercase().contains("cancel") {
+            return Err(
+                "你取消了系统授权，远程协助组件修复未完成（重试并输入本机开机密码）".into(),
+            );
+        }
+        return Err(format!("远程协助组件框架修复失败：{se}"));
+    }
+    if macos_bundle_symlinks_ok(bundle) {
+        Ok(())
+    } else {
+        Err("远程协助组件框架符号链接修复后仍不完整，请重新安装或升级邦信客户端".into())
+    }
+}
 
-/// mac：定位一个「既可用于启动、也可用于 `--password`」的 RustDesk bundle。
+/// mac：把「启动用的」和「`--password` 用的」统一成**同一个 bundle**（A 方案，2026-10-17 老8 定）。
 ///
-/// 🔴 2026-11-16 Apple 吊销整改 C（重大变更）：**不再自行安装/搬移任何第三方 app**。
-/// 旧实现在 /Applications 缺失或结构损坏时，会用
-/// `do shell script "… ditto … mv … xattr -dr com.apple.quarantine …" with administrator privileges`
-/// 索要管理员密码、替换 /Applications 下的应用、剥掉 Gatekeeper 隔离属性 ——
-/// 在 Apple 公证扫描器眼里等同 Gatekeeper bypass + 提权改系统目录，是本次账号被吊销的
-/// 直接触发项之一，已整体删除（同批删除的还有 RD_REPAIR_SH 与 macos_repair_bundle_symlinks）。
+/// 🩸 事故链（甘真机 2026-10-17）：`rustdesk_path()` 返回邦信资源包里的
+/// `BangXin.app/Contents/Resources/bin/mac/RustDesk.app/...`，而 `--password` 硬编码跑
+/// `/Applications/RustDesk.app/...` —— 用户机器上两处**各有一份**（启动台里两个图标），
+/// 版本还可能不同；落位逻辑又是「已存在就跳过」，于是永远用 A 启动、拿 B 设密码。
+/// 跨版本 IPC 的 `Data::Config` 结构会变（ACK 是 1.5 才加的）→ 服务端反序列化失败 →
+/// 1s 无 ACK → 只报一句「未获得系统授权」，无从定位。
 ///
-/// 现策略（只读、无提权）：
-///   1) 用户在 /Applications 里自己装过官方 RustDesk → 直接复用（TCC 授权跨版本保留）；
-///      结构损坏时**不修**，只报可读原因让用户重装 —— 修它就得 ad-hoc 重签 + 改系统目录。
-///   2) 否则用下载到用户目录缓存（`~/Library/Application Support/BangXin/assist`）那份：
-///      只启动，不落位、不提权。注意该位置不满足 RustDesk 的 `is_installed()` 判据，
-///      `--password` 会被 CLI 静默拒绝（exit 0），调用方需按「免密不可用」降级。
-///   3) 都没有 → 报错，由前端引导用户从官网安装。
-///
-/// 返回 (canonical exe, 是否发生了替换)。第二个值恒为 false，保留仅为调用方签名兼容。
+/// 现在（2026-10-21 方案A，用户实证「升级后没复用之前已启用的 rustdesk」）：
+/// 已装的 `/Applications/RustDesk.app` **只要存在且结构完好就永远复用**，
+/// 不再按版本字符串去覆盖它 —— 否则 macOS「屏幕录制」TCC 授权会因二进制哈希变化而失效，
+/// 升级后被控端（要截自己屏）每次都得重设。缺失 / 结构损坏才提权把**内置这份**落位到
+/// `/Applications/RustDesk.app`，旧的那份改名成 `RustDesk.app.x8bak-<时间戳>` 留作回滚点（不做 rm -rf）。
+/// 复用已装副本还能顺带保证「启动实例」与「--password 实例」是同一 bundle（IPC 版本天然一致，
+/// 正是 2026-10-17 事故要达成的目标），比原版本号比对更稳。
+/// 返回 (canonical exe, 是否发生了替换)。
 #[cfg(target_os = "macos")]
 fn macos_canonical_exe(raw: &std::path::Path) -> Result<(std::path::PathBuf, bool), String> {
+    // raw = .../RustDesk.app/Contents/MacOS/rustdesk → 上三级即 .app bundle
+    let src = raw
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        .ok_or("内置 RustDesk 路径异常（不是 .app bundle）")?;
+    // 2026-10-21 方案A：不再用版本号比对决定复用（见下方逻辑）。
+    // 内置这份 RustDesk.app 的框架符号链接可能已被打包管线解引用弄坏（🩸2026-10-18 甘真机），
+    // 但**只在真正要 ditto 落位时才修它**（见下方替换分支）—— 健康已装副本被复用时绝不碰
+    // 内置这份的签名，避免任何不必要的 ad-hoc 重签。
+    let _ = macos_bundle_version(src);
     let inst_dir = std::path::Path::new("/Applications/RustDesk.app");
-    if let Some(exe) = macos_installed_exe() {
+    // 已经就是 /Applications 那份（调用方传错/未来重构）→ 直接返回，绝不 ditto 自己到自己
+    if src == inst_dir {
+        return macos_installed_exe().map(|p| (p, false)).ok_or_else(|| {
+            "远程协助组件异常（/Applications/RustDesk.app 内无可执行文件）".to_string()
+        });
+    }
+    let inst_exe = macos_installed_exe().unwrap_or_else(|| inst_dir.join("Contents/MacOS/rustdesk"));
+    if inst_exe.is_file() {
+        // 2026-10-21 方案A：已装副本**健康即永远复用**，绝不碰它的签名/内容 → TCC 授权跨版本保留。
         if macos_bundle_symlinks_ok(inst_dir) {
-            return Ok((exe, false));
+            return Ok((inst_exe, false));
         }
-        return Err(
-            "已安装的 RustDesk 结构不完整，请在「应用程序」里删除它后从官网重新安装".into(),
-        );
+        // 已装副本结构损坏（框架符号链接断）才尝试修复；修复会 ad-hoc 重签（必然丢 TCC），
+        // 但损坏副本本就无法启动，修好比保留授权更优先。修复后仍完好则复用，否则落到下方替换。
+        if macos_repair_bundle_symlinks(inst_dir).is_ok() && macos_bundle_symlinks_ok(inst_dir) {
+            return Ok((inst_exe, false));
+        }
+        // 修复失败 → 落到下方整包替换（TCC 必然失效，但已是「无可用副本」时的唯一出路）
     }
-    if let Some(exe) = macos_cached_exe() {
-        return Ok((exe, false));
+    // 进入替换分支：先确保内置这份 RustDesk.app 结构完好（框架符号链接断会导致启动即崩），
+    // 坏了就提权自愈（ad-hoc 重签，必然丢 TCC，但这是「无可用副本」时的唯一出路，可接受）。
+    if !macos_bundle_symlinks_ok(src) {
+        let _ = macos_repair_bundle_symlinks(src);
     }
-    if raw.is_file() {
-        return Ok((raw.to_path_buf(), false));
+    // 先 ditto 到隐藏的临时目录，校验可执行后再换位 —— 换位失败时用户的旧 app 仍可用
+    // 顺手清掉**源**（资源包那份）的隔离标记：否则以后任何以 GUI 方式拉起它的路径
+    // 都会重演「RustDesk 已损坏」（直接 exec 不受影响，故失败即忽略）。
+    macos_clear_bundle_quarantine(raw);
+    let mk = format!(
+        "do shell script \"/bin/rm -rf /Applications/.X8RD.incoming ; \
+         /usr/bin/ditto '{}' /Applications/.X8RD.incoming ; \
+         [ -x /Applications/.X8RD.incoming/Contents/MacOS/rustdesk ] || exit 3 ; \
+         BAK=/Applications/RustDesk.app.x8bak-`/bin/date +%s` ; \
+         /bin/mv /Applications/RustDesk.app $BAK 2>/dev/null ; \
+         /bin/mv /Applications/.X8RD.incoming /Applications/RustDesk.app ; \
+         /usr/bin/xattr -dr com.apple.quarantine /Applications/RustDesk.app || true\" \
+         with administrator privileges",
+        src.to_string_lossy()
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &mk])
+        .output()
+        .map_err(|e| format!("提权执行失败: {e}"))?;
+    if !out.status.success() {
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if se.contains("-128") || se.to_lowercase().contains("cancel") {
+            return Err("你取消了系统授权，远程协助组件未安装（重试并输入本机开机密码）".into());
+        }
+        return Err(format!("远程协助组件落位失败（/Applications 写入被拒或包不完整）：{se}"));
     }
-    Err("远程协助组件未就绪，请重新下载或升级邦信客户端".into())
+    // 落位后重新按 CFBundleExecutable 取（名字可能是 RustDesk 而非 rustdesk）
+    let landed = macos_installed_exe().ok_or_else(|| {
+        "远程协助组件落位失败（/Applications/RustDesk.app 内无可执行文件）".to_string()
+    })?;
+    Ok((landed, true))
 }
 
 /// mac/linux：提权把永久密码写进官方 RustDesk。Err 里带**真实原因**（stdout/stderr）。
@@ -983,10 +1163,7 @@ fn macos_canonical_exe(raw: &std::path::Path) -> Result<(std::path::PathBuf, boo
 /// ⚠️ 2026-10-17（老8 定 A 方案）：返回类型从 `bool` 改成 `Result<(), String>`，
 /// 把所有失败原因**分档上抛**。旧实现三种完全不同的故障（用户取消 / 位置校验不过 /
 /// IPC 无 ACK）被压成同一句「未获得系统授权」，甘真机因此卡了两轮、我们都看不出问题在哪。
-/// 🔴 2026-11-16 Apple 吊销整改：本函数现在**只用于 Linux**。mac 分支（osascript 提权写密码）
-/// 已整段删除 —— 它是本次账号被吊销的触发项之一，且 mac 组件不再落位 /Applications 后
-/// 该路径本就不满足 RustDesk 的 `is_installed()` 判据。mac 上密码改为用户手动输入。
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(windows))]
 fn unix_set_permanent_password(exe: &std::path::Path, pw: &str) -> Result<(), String> {
     // 兜底校验：pw 会被拼进 osascript/pkexec 的 shell 字符串（无引号包裹转义），
     // 只放行前端生成的 [A-Za-z0-9] 随机密码（与服务端 setid 校验同口径），
@@ -994,8 +1171,52 @@ fn unix_set_permanent_password(exe: &std::path::Path, pw: &str) -> Result<(), St
     if pw.len() < 8 || !pw.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("密码格式不合法".into());
     }
-    // 🔴 2026-11-16 Apple 吊销整改：原 mac 分支（osascript 提权执行 `rustdesk --password`）
-    // 已整段删除，本函数现在只有 Linux 分支。mac 侧不再索要管理员权限、不再写永久密码。
+    #[cfg(target_os = "macos")]
+    {
+        // A 方案（2026-10-17 老8 定）：落位已前置到 macos_canonical_exe()，
+        // 这里拿到的 exe 必须已经在 /Applications/RustDesk.app 内 —— 与启动实例是同一份 bundle、
+        // 同一版本，否则跨版本 IPC 拿不到 ACK（见 macos_canonical_exe 的注释）。
+        let p = exe.to_string_lossy().to_string();
+        if !p.starts_with("/Applications/RustDesk.app/") {
+            return Err(format!(
+                "远程协助组件未就位（{p}），请重试以完成安装到 /Applications"
+            ));
+        }
+        let script = format!(
+            "do shell script \"'{}' --password {}\" with administrator privileges",
+            p, pw
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("提权执行失败: {e}"))?;
+        let so = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let se = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !out.status.success() {
+            if se.contains("-128") || se.to_lowercase().contains("cancel") {
+                return Err("你取消了系统授权，远程协助密码未写入（重试并在弹框输入本机开机密码）".into());
+            }
+            return Err(format!(
+                "提权写密码失败：{}",
+                if se.is_empty() { so.as_str() } else { se.as_str() }
+            ));
+        }
+        if so.contains("Done!") {
+            return Ok(());
+        }
+        if so.contains("Installation and administrative privileges") {
+            // is_installed() 不过：路径对了但 APP_NAME 不符，或落到别的副本上
+            return Err(format!(
+                "RustDesk 未通过安装位置校验（{p}），远程协助组件必须是 /Applications/RustDesk.app"
+            ));
+        }
+        if so.is_empty() {
+            return Err(
+                "远程协助密码写入无响应（RustDesk 未在运行或版本不匹配），请重试".into()
+            );
+        }
+        return Err(format!("远程协助密码写入失败：{so}"));
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let p = exe.to_string_lossy().to_string();
@@ -1226,8 +1447,10 @@ read_jobs = []
 /// 直接跑在 async 命令里会占死 tokio worker（拖累 IPC 等其它任务）。照 download_file 范式：
 /// 整段逻辑移入 spawn_blocking（阻塞线程池），async 壳只做转发；各平台分支代码原样不动。
 #[tauri::command]
-async fn ensure_rustdesk(_app: tauri::AppHandle, _expected_rid: String, _password: String) -> Result<EnsureOut, String> {
-    Err("远程协助暂不支持 macOS/Linux".into())
+async fn ensure_rustdesk(app: tauri::AppHandle, expected_rid: String, password: String) -> Result<EnsureOut, String> {
+    tauri::async_runtime::spawn_blocking(move || ensure_rustdesk_blocking(app, expected_rid, password))
+        .await
+        .map_err(|e| format!("远程协助就绪线程异常：{e}"))?
 }
 
 fn ensure_rustdesk_blocking(app: tauri::AppHandle, expected_rid: String, password: String) -> Result<EnsureOut, String> {
@@ -1444,12 +1667,7 @@ fn ensure_rustdesk_blocking(app: tauri::AppHandle, expected_rid: String, passwor
             });
         }
         // Err 里带真实原因（用户取消 / 位置校验不过 / IPC 无 ACK），不再压成一句万能文案
-        // 🔴 2026-11-16 Apple 吊销整改：mac 不再自动写永久密码（原走 osascript 提权，
-        // 是本次账号被吊销的触发项之一）；密码改为用户在 RustDesk 界面手动查看/输入。
-        #[cfg(all(unix, not(target_os = "macos")))]
         unix_set_permanent_password(&exe, pw)?;
-        #[cfg(target_os = "macos")]
-        let _ = (&exe, pw);
         // 清理临时实例（open_rustdesk 之后按需再拉；与 Windows 就绪链路同套路）
         kill_rustdesk_procs();
         // 密码就绪后才切审批模式（免 Accept 按钮；官方无 hide_cm，面板 3s 自最小化）
@@ -1471,7 +1689,24 @@ fn ensure_rustdesk_blocking(app: tauri::AppHandle, expected_rid: String, passwor
 /// 都随安装包装好，不需要系统级安装（保持与现有链路一致，不给用户多一个按钮）。
 #[tauri::command]
 async fn install_rustdesk() -> Result<String, String> {
-    Err("远程协助暂不支持 macOS/Linux".into())
+    // 2026-10-24 P1-RS-5：linux_install_rustdesk 内含 curl/wget .output() + pkexec .output()
+    // （用户授权可无限阻塞），直跑 async 体占死 tokio worker。移入 spawn_blocking。
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "linux")]
+        {
+            linux_install_rustdesk()
+        }
+        #[cfg(windows)]
+        {
+            win_install_assist()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            mac_install_rustdesk()
+        }
+    })
+    .await
+    .map_err(|e| format!("远程协助组件安装线程异常：{e}"))?
 }
 
 /// Windows：按需下载安装品牌化 X8Assist（2026-11-11 方案 A：组件不再打进安装包）。
@@ -1503,7 +1738,7 @@ fn win_install_assist() -> Result<String, String> {
     let _ = Command::new("curl.exe")
         .args(["-L", "--fail", "-s", "--max-time", "60", "-o"])
         .arg(&man)
-        .arg("https://im.x8fde.com/app/latest-assist.json")
+        .arg(server_config::app_url("/latest-assist.json"))
         .status();
 
     let mut url = String::new();
@@ -1614,7 +1849,7 @@ fn mac_install_rustdesk() -> Result<String, String> {
     let _ = Command::new("/usr/bin/curl")
         .args(["-L", "--fail", "-s", "--max-time", "60", "-o"])
         .arg(&man)
-        .arg("https://im.x8fde.com/app/latest-assist.json")
+        .arg(server_config::app_url("/latest-assist.json"))
         .status();
 
     let plat = if cfg!(target_arch = "aarch64") {
@@ -1693,11 +1928,11 @@ fn mac_install_rustdesk() -> Result<String, String> {
     if !dt.success() {
         return Err("组件落位失败，请重试".into());
     }
-    // 🔴 2026-11-16 Apple 吊销整改 B：已删除原先这里的
-    //   `xattr -dr com.apple.quarantine <dst>`
-    // 说明：我们对缓存里的组件一律用 CLI 直接 exec，不经过 LaunchServices，因此不会触发
-    // Gatekeeper 的隔离检查；而「主动剥隔离属性」在公证扫描器眼里是绕过 Gatekeeper 的动作，
-    // 是本次被吊销的触发项之一。若将来改为 GUI 拉起，应走正常签名/公证，不得再 xattr 去掉。
+    // 清隔离标记：不清会触发 Gatekeeper「已损坏」。用户对自己的文件有 xattr 权限，无需提权。
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&dst)
+        .output();
     if macos_cached_exe().is_none() {
         return Err("组件安装后未找到可执行文件，请到下载页手动安装".into());
     }
@@ -1845,11 +2080,11 @@ fn linux_install_rustdesk() -> Result<String, String> {
         other => return Err(format!("暂不支持的 CPU 架构：{other}（请到下载页取通用 AppImage）")),
     };
     let fam = linux_pkg_family().ok_or_else(|| {
-        "未能识别当前 Linux 发行版，请到 https://im.x8fde.com/app/download.html 手动下载组件".to_string()
+        format!("未能识别当前 Linux 发行版，请到 {} 手动下载组件", server_config::app_url("/download.html"))
     })?;
     // 包名与七牛对象名一致（x8im_dl.php 白名单已放行），走 CDN 中转避免 GitHub 慢/被墙
     let file = format!("rustdesk-{RD_VER}-{arch}.{fam}");
-    let url = format!("https://im.x8fde.com/x8/x8im_dl.php?f={file}");
+    let url = server_config::site_url(&format!("/x8/x8im_dl.php?f={file}"));
     let dest = format!("/tmp/{file}");
     linux_download(&url, &dest)?;
     if !std::path::Path::new(&dest).is_file() {
@@ -2022,7 +2257,7 @@ fn linux_self_update_blocking() -> Result<String, String> {
     let fam = linux_pkg_family()
         .ok_or_else(|| "未能识别当前 Linux 发行版，请到下载页手动下载安装".to_string())?;
     let file = format!("BangXin-linux{arch}.{fam}");
-    let url = format!("https://im.x8fde.com/x8/x8im_dl.php?f={file}");
+    let url = server_config::site_url(&format!("/x8/x8im_dl.php?f={file}"));
     let dest = format!("/tmp/{file}");
     let _ = std::fs::remove_file(&dest);
     linux_download(&url, &dest)?;
@@ -2168,8 +2403,75 @@ fn assist_exe(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 /// 2026-10-16：async —— 内部 kill_rustdesk_procs（taskkill .output()）等阻塞调用
 ///             不得占主线程，否则点「一键连接」也会整窗未响应。
 #[tauri::command]
-async fn open_rustdesk(_app: tauri::AppHandle, _target: String, _password: Option<String>) -> Result<(), String> {
-    Err("远程协助暂不支持 macOS/Linux".into())
+async fn open_rustdesk(app: tauri::AppHandle, target: String, password: Option<String>) -> Result<(), String> {
+    // 2026-10-24 P1-RS-2：整段（kill taskkill/pkill .output() + 多次 fs 写 + 再杀进程）都是阻塞调用，
+    // 直跑 async 体占死 tokio worker（AppHangB1 冻结病灶残留）。移入 spawn_blocking，async 壳只转发。
+    tauri::async_runtime::spawn_blocking(move || {
+    if target.trim().is_empty() {
+        // 空 = 按需启动本机 X8Assist 进入待控状态，等对方连入。
+        // 2026-10-16 老8 定（性能优先）：**不再开机常驻**（installer.nsh 已删 HKLM Run 自启），
+        // 只在「接受远程协助」时拉起，协助结束或空闲由 assist_idle_reap / close_rustdesk 回收。
+        // 启动方式 = **主进程模式（不带 `--server`）**，两点实测依据：
+        //   · `--server` 会置 IS_SERVER=true，于是 `src/server/connection.rs:2836` 在连接建立时
+        //     `run_as_user("--tray")` 拉起托盘进程 → 托盘出现 X8Assist 图标（老8 不要）。
+        //   · 主进程模式 IS_SERVER=false → 不拉 `--tray`；本机实测（自连 255610226）进程数不增、
+        //     无托盘，且 IPC 管道 `X8Assist\query` 正常就绪（供邦信驱动），冷启动 `--get-id` 0.2s。
+        // 窗口保持隐藏：hide_cm 三项（连接管理器窗口不出现）。
+        // 2026-10-15 老8 要求：先结束已有实例再拉起，避免多实例并存（hbbs 注册互踩）
+        kill_rustdesk_procs();
+        // 2026-10-15：连接前幂等确保自建服务器配置已写入（防「配置没落位」打回公共节点）
+        // 🔴 2026-11-06：写不进去直接报错，别把用户送到官方节点去撞「Key 不匹配」
+        ensure_rustdesk_server_config().map_err(|e| format!("远程协助服务器配置未就绪：{e}"))?;
+        // 2026-10-16 老8：本机进入待控状态前，先把「连接管理器窗口」（含权限面板）关成不显示
+        ensure_approve_config();
+        // 2026-10-15 老8 定：必须品牌化 X8Assist.exe，未装报错提示重装/升级
+        let exe = assist_exe(&app)?;
+        Command::new(&exe)
+            .spawn()
+            .map_err(|e| format!("启动 RustDesk 失败: {e}"))?;
+        // 2026-10-16 老8：主窗（你的桌面）别盖在邦信上 —— 后台线程重试隐藏
+        hide_assist_windows_retried();
+        // mac/linux：官方客户端无 hide_cm，对端连入时连接管理器仍会弹（无 Accept 按钮、
+        // 3s 自最小化）—— 待控期间持续隐藏所有 rustdesk 窗口，视觉与 Windows 一致。
+        #[cfg(not(windows))]
+        hide_assist_windows_while_running();
+        Ok(())
+    } else if target.chars().all(|c| c.is_ascii_digit()) {
+        // 纯数字 = 对方 ID，直接发起控制；带密码则一并下发（免输密码/免确认）
+        // 2026-10-15：连接前幂等确保自建服务器配置已写入（防「配置没落位就直连」打回公共节点）
+        // 2026-10-15 老8 要求：先结束已有实例再拉起，避免多实例并存
+        // 🔴 2026-11-06：同上，配置未就绪一律中断，不静默连公共节点
+        ensure_rustdesk_server_config().map_err(|e| format!("远程协助服务器配置未就绪：{e}"))?;
+        kill_rustdesk_procs();
+        // 2026-10-16 老8：旧实例已退出、新进程尚未启动 —— 正是把本机保存的该对端偏好
+        // 写成顺手值的时机（画面适应窗口 + 收起工具栏），用户点一下就走，不必再调菜单。
+        let _ = ensure_peer_prefs(&target);
+        // 2026-10-16 老8：控制端同理 —— 本机会话窗口（权限面板）不要弹
+        ensure_approve_config();
+        // 2026-10-15 老8 定：控制端同样必须品牌化 X8Assist.exe
+        let exe = assist_exe(&app)?;
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--connect").arg(&target);
+        if let Some(p) = password.as_deref().filter(|p| !p.is_empty()) {
+            cmd.arg("--password").arg(p);
+        }
+        cmd.spawn().map_err(|e| format!("启动 RustDesk 失败: {e}"))?;
+        // 2026-10-17 修复（老8 报「点了/对方接受/远程窗口没出来」）：控制端**绝不可**无差别隐藏
+        // X8Assist 窗口。原 hide_assist_windows_retried() 在拉起后 6s 内把进程名下所有可见窗口
+        // SW_HIDE —— 局域网/同公司网络打洞快，远程桌面「会话窗口」常在 6s 内弹出即被永久藏死，
+        // 用户眼前只剩邦信、看不到对方屏幕（被控端那支保留隐藏，彼时还没有会话窗口）。
+        // 连接管理器窗口（--cm）在密码已就绪机器上已由 ensure_hide_cm()（approve-mode=password）
+        // 从配置层压掉，无需靠循环藏；会话窗口必须可见 —— 故此处不调 hide。
+        Ok(())
+    } else if target.starts_with("rustdesk://") {
+        open_external(&target).map_err(|e| format!("拉起协议失败: {e}"))?;
+        Ok(())
+    } else {
+        Err("无效的 RustDesk 目标".into())
+    }
+    })
+    .await
+    .map_err(|e| format!("远程协助拉起线程异常：{e}"))?
 }
 
 /// 2026-10-15 老8 要求：结束远程协助时把托盘里的 RustDesk 一并关掉 —— 被控端 --tray
@@ -2177,7 +2479,12 @@ async fn open_rustdesk(_app: tauri::AppHandle, _target: String, _password: Optio
 /// 杀不到，服务化常驻场景不受影响。
 /// 2026-10-16：async —— 内部 taskkill 阻塞调用移出主线程（同上）。
 #[tauri::command]
-async fn close_rustdesk() {}
+async fn close_rustdesk() {
+    // 2026-10-24 P1-RS-3：taskkill/pkill .output() 阻塞，移出 tokio worker。
+    tauri::async_runtime::spawn_blocking(kill_rustdesk_procs)
+        .await
+        .ok();
+}
 
 /// 2026-10-16 老8 定「不用时就都 kill」：空闲回收。
 /// 本机 X8Assist 已按需启动、但**当前没有任何远程会话连接**时，全部结束（省资源、不留残进程）。
@@ -2187,7 +2494,40 @@ async fn close_rustdesk() {}
 /// 用 tasklist/netstat 而非 Win32 API，避免额外依赖；只按 ASCII 字段解析，
 /// 中文系统 GBK 行内汉字不影响（状态列 "ESTABLISHED" 恒为英文）。
 #[tauri::command]
-async fn assist_idle_reap() -> bool { false }
+async fn assist_idle_reap() -> bool {
+    // 2026-10-24 P1-RS-4：tasklist/netstat/taskkill（及非 Win 的 pgrep/lsof/ss/pkill）全 .output() 阻塞，
+    // 直跑 async 体占死 tokio worker。整段移入 spawn_blocking。
+    tauri::async_runtime::spawn_blocking(move || {
+    #[cfg(not(windows))]
+    {
+        // mac/linux（2026-10-16 补平台缺口）：与 Windows 同判据 —— 进程在、但没有
+        // 「真正的会话」连接（远端端口全是 hbbs/hbbr 的 21116/21117）就回收。
+        // 取不到网络信息时 unix_has_live_session 返回 true → 宁可不回收（防误杀）。
+        if !unix_rustdesk_running() {
+            return false; // 本来就没进程 → 无需回收
+        }
+        if unix_has_live_session() {
+            return false; // 会话进行中 → 绝不动
+        }
+        kill_rustdesk_procs();
+        true
+    }
+    #[cfg(windows)]
+    {
+        let pids = assist_pids();
+        if pids.is_empty() {
+            return false; // 本来就没进程 → 无需回收
+        }
+        if assist_has_live_session(&pids) {
+            return false; // 会话进行中 → 绝不动
+        }
+        kill_rustdesk_procs();
+        true
+    }
+    })
+    .await
+    .unwrap_or(false)
+}
 
 /// 本机 X8Assist 进程 PID 列表（tasklist CSV 行：`"X8Assist.exe","11664",...`）
 #[cfg(windows)]
@@ -2289,15 +2629,23 @@ fn park_pid_windows(pids: &std::collections::HashSet<u32>) {
 }
 
 /// mac/linux 对应实现：隐藏官方 RustDesk 的全部窗口（等价 Windows EnumWindows+SW_HIDE）。
-///   mac：**2026-11-16 已停用**。原实现是
-///        `osascript -e 'tell application "System Events" to set visible of process "rustdesk" to false'`，
-///        即用 UI 脚本把另一个进程的窗口设为不可见 —— 这在 Apple 公证扫描器眼里是
-///        隐蔽远控的典型特征（也是本次账号被吊销的触发项之一），已整段删除。
-///        代价：被控端待控时，官方 RustDesk 的连接面板会显示出来（功能不受影响，只是视觉回退）。
-///        后续如需隐藏，只能用 NSRunningApplication.hide()（进程内 API），不得再用 AppleScript。
+///   mac：osascript 让 System Events 把 rustdesk 进程的所有窗口设为不可见。需邦信在
+///        「系统设置-隐私与安全性-辅助功能」获授权；未授权时静默失败（窗口照常显示，
+///        远程功能本身不受影响）。
 ///   linux：wmctrl 可用时把 rustdesk 类窗口置 hidden（发行版未装 wmctrl 则跳过）。
+/// 被控端待控期间可反复调用（见 hide_assist_windows_while_running）——官方客户端无
+/// hide_cm，对端连入时连接管理器窗口会晚于启动期出现，只有持续隐藏才盖得住。
 #[cfg(not(windows))]
 fn hide_assist_windows() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to set visible of process \"rustdesk\" to false",
+            ])
+            .output();
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // wmctrl -lx 行：`0x04200000  0 rustdesk.Rustdesk  host  title`，第 3 列是类名
@@ -2447,6 +2795,7 @@ mod evq {
         serde_json::json!({ "seq": cur, "events": evs })
     }
 }
+
 
 /// 下载目录（Windows `%USERPROFILE%\Downloads`；其余 `~/Downloads`）。
 /// 2026-10-23 S2：抽成函数 —— download_file 落盘与 reveal_file 的目录校验必须用同一份定义，
@@ -3725,6 +4074,7 @@ async fn download_file(app: tauri::AppHandle, url: String, token: String, name: 
     let safe = sanitize_filename(&name);
     let dest = dir.join(&safe);
 
+
     // 2026-10-23 重构：**弃用系统 curl，改为进程内 blocking HTTP 下载**。
     // 原因（老8 真机报错）：`curl: (6) getaddrinfo() thread failed to start`
     // —— Windows 版 curl 的异步 DNS 解析要另起线程，线程创建失败就直接解析不了域名，
@@ -3831,15 +4181,23 @@ async fn reveal_file(path: String) -> Result<(), String> {
     if !p.is_file() {
         return Err("文件尚未下载，无法定位".into());
     }
-    // 2026-10-23 S2：只允许定位「下载目录内」的文件。
+    // 2026-10-23 S2：只允许定位「白名单目录内」的文件。
     // 旧实现直接 explorer /select, <任意路径>：前端（或被注入的脚本）传什么就打开什么，
     // 等于把「定位文件」变成任意本地路径存在性探测器 + 文件管理器导航能力。
     // 两侧都 canonicalize：a) 吃掉 `..`/符号链接；b) Windows 统一成 `\\?\C:\...` 前缀，比较才可靠。
+    // 2026-12-08（老8 报「文件收到了但点『在文件夹中显示』提示收不到」）：
+    // 落盘早已迁到「保存目录」auto_saved_dir()（默认 安装目录\downfiles，可在资料里改），
+    // 但这里还只认 downloads_dir() —— 两者漂移导致刚落盘的文件反而被自己的白名单拦下。
+    // 改为「下载目录 ∪ 保存目录」双白名单：文件落哪就能定位哪，仍是白名单、不放开任意路径。
     let dir = downloads_dir();
+    let saved = auto_saved_dir();
     let canon_p = std::fs::canonicalize(&p).map_err(|e| format!("无法解析路径：{}", e))?;
     let canon_dir = std::fs::canonicalize(&dir).map_err(|e| format!("无法解析下载目录：{}", e))?;
-    if !canon_p.starts_with(&canon_dir) {
-        return Err("只允许在下载目录中定位文件".into());
+    // 保存目录可能尚未创建（canonicalize 失败）→ 忽略这一支，不阻塞下载目录判定。
+    let canon_saved = std::fs::canonicalize(&saved).ok();
+    let in_saved = canon_saved.as_ref().map(|c| canon_p.starts_with(c)).unwrap_or(false);
+    if !canon_p.starts_with(&canon_dir) && !in_saved {
+        return Err("只允许在下载目录或保存目录中定位文件".into());
     }
     let path = canon_p.to_string_lossy().to_string();
 
@@ -3933,6 +4291,32 @@ async fn ext_open_window(app: tauri::AppHandle, app_id: String, url: String, w: 
         Err(e) => open_external(&url)
             .map_err(|e2| format!("新建窗口失败({e})，浏览器回落失败({e2})")),
     }
+}
+
+/// 链接页内预览独立窗口（2026-12-18）：目标站点常带 X-Frame-Options/CSP 禁止 iframe 嵌入
+/// （浏览器显示「拒绝连接」），桌面端改用原生 WebView 窗口直接加载。
+/// 与 ext_open_window 差异：建窗失败直接返回 Err（不回落到系统浏览器），由前端降级页内 iframe。
+#[tauri::command]
+async fn link_preview_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("无效地址".into());
+    }
+    let parsed = url.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
+    if let Some(win) = app.get_webview_window("link-preview") {
+        let _ = win.navigate(parsed);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(&app, "link-preview", tauri::WebviewUrl::External(parsed))
+        .title("链接预览 — 关闭此窗口返回邦信")
+        .inner_size(1100.0, 760.0)
+        .min_inner_size(480.0, 360.0)
+        .center()
+        .build()
+        .map(|_| ())
+        .map_err(|e| format!("新建窗口失败: {e}"))
 }
 
 /// 关闭某个小程序的独立窗口（不存在则静默成功，供前端删除小程序时联动关窗）
@@ -4916,26 +5300,11 @@ fn fde_float_close(app: &tauri::AppHandle) {
     }
     FDE_FLOAT_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(w) = app.get_webview_window("fde-float") {
-        // 🔴 2026-12-03：Windows 显示走的是原生 SW_SHOWNOACTIVATE（绕开 tao），
-        // tao 内部的 VISIBLE 位仍停在 false，它的 hide() 会因「无 diff」静默空转 →
-        // 邦灵收不起来（同类坑：7697 主窗显隐兜底）。这里改 Win32 直藏。
-        #[cfg(target_os = "windows")]
-        {
-            match w.hwnd() {
-                Ok(h) => {
-                    if w32_visible(h.0) {
-                        w32_hide(h.0);
-                    }
-                }
-                Err(_) => {
-                    let _ = w.hide();
-                }
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = w.hide();
-        }
+        // 🔴 2026-12-16：改 close() 替代 hide()。
+        // 透明无边框 WebView2 在部分机型上 hide 后仍留一个不可点击的白块僵尸（渲染层与窗口壳不同步）。
+        // close() 彻底销毁 WebView2 controller，下次 show_ex 检测 None 会自动走 fde_build_window 重建，
+        // 该降级链路已完整，零额外成本。
+        let _ = w.close();
     }
 }
 
@@ -6218,7 +6587,8 @@ fn fde_upd_show_impl(
     }
 
     let url = format!(
-        "https://im.x8fde.com/app/fde-upd.html?stage={}&pct={}&el={}&eta={}&ver={}&got={}&total={}",
+        "{}?stage={}&pct={}&el={}&eta={}&ver={}&got={}&total={}",
+        server_config::app_url("/fde-upd.html"),
         url_encode(stage),
         pct,
         el,
@@ -6786,12 +7156,8 @@ async fn detect_wechat() -> bool {
         }
         #[cfg(target_os = "macos")]
         {
-            // 🔴 2026-11-16 Apple 吊销整改：原用完整路径 `WeChat.app/Contents/MacOS/WeChat`
-            // 做 pgrep -f 匹配，该字符串会留在主二进制里被公证扫描器读到。
-            // 改为按进程名精确匹配（macOS 微信进程名恒为 WeChat）——功能等价，
-            // 但不再把第三方 app 的内部路径写进我们的签名包。
             Command::new("pgrep")
-                .args(["-x", "WeChat"])
+                .args(["-f", "WeChat.app/Contents/MacOS/WeChat"])
                 .output()
                 .map(|o| !o.stdout.is_empty())
                 .unwrap_or(false)
@@ -7322,38 +7688,18 @@ pub(crate) fn apply_patch_task(ctx: &TaskCtx) -> Result<(), String> {
     // 优先用随包自带的 elevate.exe 提权无窗启动 updater-task.cmd（SW_HIDE，不弹黑窗）；
     // 仅当该工具缺失（极老版本没带上）时，才回退到 PowerShell Start-Process -WindowStyle Hidden。
     //
-    // 🔴 2026-11-13 老8：升级时弹出 DOS 窗口（看着不舒服）。根因在计划任务的动作本身
-    // （`cmd /c updater-task.cmd` + /IT → 任务计划器给它一个可见控制台），已在
-    // installer.nsh / post-update.cmd 改为 wscript 隐藏启动。降级通道同步改：
-    // elevate 起 wscript 跑 updater-silent.vbs（wscript 是 GUI 子系统，零控制台），
-    // 只有 vbs 缺失（极老版本没带上）才退回旧的 cmd.exe /c updater-task.cmd。
+    // 🔴 2026-12-19：降级通道不再优先走 wscript/vbs —— 企业机禁用 WSH 时 vbs 静默失效，
+    //   主通道（计划任务动作也是 wscript）和降级通道会一起死，用户只看到卡在 95%。
+    //   elevate.exe 本身用 SW_HIDE 隐藏子进程窗口，直接 cmd /c 跑 .cmd 不会弹黑窗。
     let elevate = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|p| p.join("elevate.exe")))
         .unwrap_or_else(|| std::path::PathBuf::from("elevate.exe"));
-    // 隐藏启动器同理：fresh vbs 存在就用它（指向 fresh cmd），否则回落旧的。
-    let fresh_vbs = ctx.updates.join("updater-fresh.vbs");
-    let silent = if fresh_vbs.exists() {
-        Some(fresh_vbs)
-    } else {
-        ctx.updates.parent().map(|p| p.join("updater-silent.vbs"))
-    };
     let (c2, o2) = if elevate.exists() {
-        match silent.as_ref().filter(|p| p.exists()) {
-            Some(vbs) => win_run_capture(
-                &elevate.to_string_lossy(),
-                &[
-                    "wscript.exe",
-                    "//B",
-                    "//Nologo",
-                    &vbs.display().to_string(),
-                ],
-            ),
-            None => win_run_capture(
-                &elevate.to_string_lossy(),
-                &["cmd.exe", "/c", &script.display().to_string()],
-            ),
-        }
+        win_run_capture(
+            &elevate.to_string_lossy(),
+            &["cmd.exe", "/c", &script.display().to_string()],
+        )
     } else {
         let ps = format!(
             "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','\"{}\"' -Verb RunAs -WindowStyle Hidden",
@@ -7371,6 +7717,46 @@ pub(crate) fn apply_patch_task(ctx: &TaskCtx) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// 兜底通道：提权直接运行已验签落盘的安装包 `/S /UPDATE /R`，不依赖计划任务 / wscript / cmd。
+/// elevate.exe 走 ShellExecuteW("runas")（会弹一次 UAC，用户点「是」即可）。
+#[cfg(windows)]
+pub(crate) fn elevate_run_setup(setup: &std::path::Path) -> Result<(), String> {
+    if !setup.exists() {
+        return Err(format!("安装包不存在: {}", setup.display()));
+    }
+    let setup_s = setup.to_string_lossy().to_string();
+    upd_log(&format!(
+        "[updater] 兜底: 提权直跑安装包 /S /UPDATE /R {}", setup_s
+    ));
+    let elevate = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.join("elevate.exe")))
+        .unwrap_or_else(|| std::path::PathBuf::from("elevate.exe"));
+    let (code, out) = if elevate.exists() {
+        win_run_capture(
+            &elevate.to_string_lossy(),
+            &[&setup_s, "/S", "/UPDATE", "/R"],
+        )
+    } else {
+        let ps = format!(
+            "Start-Process -FilePath '{}' -ArgumentList '/S','/UPDATE','/R' -Verb RunAs",
+            setup_s.replace('\'', "''")
+        );
+        win_run_capture(
+            "powershell",
+            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps],
+        )
+    };
+    upd_log(&format!("[updater] 兜底提权直跑结果: code={code} out={out}"));
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "提权直跑安装包失败（code={code}；1=用户取消 UAC）: {out}"
+        ))
+    }
 }
 
 /// 跑一个 Windows 命令并捕获输出（CREATE_NO_WINDOW，不弹黑窗）。
@@ -7608,8 +7994,10 @@ async fn win_auto_update(
         if g.exists() {
             upd_log("[入口] 已存在 upgrade-giveup.txt，拒绝自动升级");
             return Err(
-                "自动升级已连续失败 3 次（多半被安全软件拦了）。请手动下载安装最新版：https://im.x8fde.com/app/"
-                    .into(),
+                format!(
+                    "自动升级已连续失败 3 次（多半被安全软件拦了）。请手动下载安装最新版：{}/",
+                    server_config::get().app.trim_end_matches('/')
+                ),
             );
         }
     }
@@ -7852,7 +8240,7 @@ async fn win_patch_update_inner(
                 .map_err(|e| format!("初始化 HTTP 失败: {e}"))
         };
         let lj = cli()?
-            .get("https://im.x8fde.com/app/latest.json")
+            .get(&server_config::get().latest_json())
             .send()
             .and_then(|r| r.error_for_status())
             .and_then(|r| r.text())
@@ -8002,6 +8390,7 @@ fn decode_sig_text(s: &str) -> Result<String, String> {
 /// 阶段经 `x8-upd-stage` 事件推给前端。这样即使前端 JS / WebView2 抽风，升级照跑。
 // win_upd_start 已迁移到 updater 模块（同步 fn，见 updater.rs）
 
+
 /// 版本号比较：把 "1.6.3" / "1.6.10" 拆成数字段逐段比。
 /// 返回 Ordering；无法解析的段按 0 处理（"1.6.x" 之类）。
 #[cfg(windows)]
@@ -8024,6 +8413,7 @@ fn cmp_ver(a: &str, b: &str) -> std::cmp::Ordering {
     }
     std::cmp::Ordering::Equal
 }
+
 
 /// 2026-11-02 白屏自愈：WebView2 长挂机 / 系统睡眠后渲染上下文丢失，
 /// 主窗客户区变白板（标题栏是系统画的所以照常显示）。唯一稳定恢复手段是 reload 远程页。
@@ -8617,8 +9007,20 @@ fn x8_auth_clear(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn x8_nav(app: tauri::AppHandle, target: String) -> Result<String, String> {
     let u = tauri::Url::parse(&target).map_err(|e| format!("url: {e}"))?;
-    let host_ok = u.host_str().map(|h| h == "im.x8fde.com").unwrap_or(false);
-    if u.scheme() != "https" || !host_ok || !u.path().starts_with("/app/") {
+    let host_ok = u
+        .host_str()
+        .map(server_config::is_site_host)
+        .unwrap_or(false);
+    let app_path = {
+        let a = server_config::get().app;
+        let p = a
+            .split_once("://")
+            .map(|(_, r)| r)
+            .and_then(|r| r.split_once('/').map(|(_, p)| format!("/{}", p.trim_matches('/'))))
+            .unwrap_or_else(|| "/app".to_string());
+        if p == "/" { "/".to_string() } else { p }
+    };
+    if u.scheme() != "https" || !host_ok || !u.path().starts_with(&app_path) {
         return Err(format!("拒绝导航到非应用地址: {target}"));
     }
     let w = app
@@ -8685,7 +9087,7 @@ fn nav_report(msg: &str) {
         .build()
     {
         let _ = c
-            .post("https://im.x8fde.com/x8/errlog.php")
+            .post(server_config::site_url("/x8/errlog.php"))
             .header("Content-Type", "text/plain")
             .body(body)
             .send();
@@ -8881,7 +9283,7 @@ fn spawn_self_restart() -> Result<(), String> {
 fn origin_reachable() -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
-    let Ok(addrs) = "im.x8fde.com:443".to_socket_addrs() else {
+    let Ok(addrs) = server_config::get().host_port().to_socket_addrs() else {
         return false;
     };
     for a in addrs.take(3) {
@@ -8920,7 +9322,10 @@ async fn restart_in_place(app: &tauri::AppHandle) -> Result<String, String> {
     if !reachable {
         // 没真正重启 → 把配额还回去，等网络恢复后还能再自愈一次（否则一次误判就永久放弃）
         RUN_RESTART_DONE.store(false, Ordering::SeqCst);
-        nav_write("restart aborted: im.x8fde.com:443 不可达（网络/出口问题，重启无益）");
+        nav_write(&format!(
+            "restart aborted: {} 不可达（网络/出口问题，重启无益）",
+            server_config::get().host_port()
+        ));
         nav_report("nav-restart-offline");
         return Ok("offline".into());
     }
@@ -8960,8 +9365,31 @@ async fn x8_reload_ui(app: tauri::AppHandle) -> Result<String, String> {
             return Ok("busy".into());
         }
     };
+    // 2026-12-18 修复「刷新多次仍不换版」：本地资源目录由 fe_update 落盘，导航前先按需
+    // 检查并下载最新热更包（等 active.txt 切好再导航）。最多等 25 秒，超时照常导航。
+    {
+        use std::time::Duration;
+        let app_fe = app.clone();
+        let r = tauri::async_runtime::spawn_blocking(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(fe_update::ensure_latest(&app_fe));
+            });
+            match rx.recv_timeout(Duration::from_secs(25)) {
+                Ok(Ok(Some(v))) => format!("updated {v}"),
+                Ok(Ok(None)) => "uptodate".to_string(),
+                Ok(Err(e)) => format!("err {e}"),
+                Err(_) => "timeout".to_string(),
+            }
+        })
+        .await;
+        match r {
+            Ok(s) => nav_write(&format!("fe_update 预检 {s}")),
+            Err(e) => nav_write(&format!("fe_update 预检 join err {e}")),
+        }
+    }
     let ts = chrono::Utc::now().timestamp_millis();
-    let target = format!("https://im.x8fde.com/app/?_b=rust{ts}");
+    let target = format!("{}/?_b=rust{ts}", server_config::get().app.trim_end_matches('/'));
     let marker = format!("_b=rust{ts}");
     nav_write(&format!("reload_ui start target={target}"));
 
@@ -9016,7 +9444,7 @@ async fn x8_rebuild_ui(app: tauri::AppHandle) -> Result<String, String> {
         }
     };
     let ts = chrono::Utc::now().timestamp_millis();
-    let target = format!("https://im.x8fde.com/app/?_b=rb{ts}");
+    let target = format!("{}/?_b=rb{ts}", server_config::get().app.trim_end_matches('/'));
     let marker = format!("_b=rb{ts}");
     nav_write(&format!("rebuild_ui start target={target}"));
 
@@ -9036,6 +9464,8 @@ async fn x8_rebuild_ui(app: tauri::AppHandle) -> Result<String, String> {
     nav_write("rebuild_ui eval 未 commit → 进程级重启");
     restart_in_place(&app).await
 }
+
+
 
 fn main() {
     // 2026-10-23 老8：先上硬单实例锁，再初始化任何 GUI/WebView（顺序不能反，
@@ -9058,6 +9488,27 @@ fn main() {
         // 自动升级：updater 检查/下载安装 + process 重启（远程页面经 ACL 调用）
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // 远程域通配后，运行时兜底：主窗只允许停留在 server.json 配置的站点域。
+        .on_page_load(|webview, payload| {
+            if webview.label() != "main" {
+                return;
+            }
+            let url = payload.url();
+            let scheme = url.scheme();
+            if scheme != "https" && scheme != "http" {
+                return;
+            }
+            let host = url.host_str().unwrap_or("");
+            let local = host == "localhost" || host == "127.0.0.1";
+            if local || server_config::is_site_host(host) {
+                return;
+            }
+            let target = server_config::app_entry(&webview.app_handle().package_info().version.to_string());
+            let _ = open_external(url.as_str());
+            if let Ok(u) = target.parse() {
+                let _ = webview.navigate(u);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_rustdesk_id,
             open_rustdesk,
@@ -9096,6 +9547,7 @@ fn main() {
             open_workbench,
             // 扩展面板（2026-10-24）：小程序独立内嵌窗口单例 ext-<appId>
             ext_open_window,
+            link_preview_window,
             ext_close_window,
             ext_focus_window,
             open_in_browser,
@@ -9189,10 +9641,6 @@ fn main() {
             wx_cache::wx_customer_list,
             wx_cache::wx_customer_set,
             wx_cache::wx_status,
-            mac_wx_setup::wx_setup_state,
-            mac_wx_setup::wx_setup_run,
-            mac_wx_setup::wx_restore_wechat,
-            mac_wx_setup::wx_wechat_relogin,
             wx_cache::wx_sync_now,
             wx_cache::wx_set_active,
             wx_cache::wx_pick_messages,
@@ -9208,9 +9656,20 @@ fn main() {
             autostart_set,
             // 2026-11-16 IPC 卡死定性探针：同步/异步双 ping，只回不卡（四处同步）
             ipc_probe::x8_ping,
-            ipc_probe::x8_ping_async
+            ipc_probe::x8_ping_async,
+            // 2026-12-23 Mac 另存为原生 IPC 通道（绕开不可达的本地回环 HTTP）
+            mac_save_as
         ])
         .setup(|app| {
+            // 商业化：先加载 server.json / X8_SERVER，后续所有导航、升级、回调都读它
+            server_config::init(app.handle());
+            #[cfg(not(target_os = "windows"))]
+            if let Some(w) = app.get_webview_window("main") {
+                let url = server_config::app_entry(&app.package_info().version.to_string());
+                if let Ok(u) = url.parse() {
+                    let _ = w.navigate(u);
+                }
+            }
             // 2026-11-16 IPC 定性探针：日志落 app_data_dir/ipc_probe.log
             if let Ok(dir) = app.path().app_data_dir() {
                 crate::ipc_probe::init(dir);
@@ -9260,8 +9719,31 @@ fn main() {
                 });
             }
             // 2026-11-07 方案 B PoC：本地静态资源拦截（未配置时直接 return，零行为变化）
+            // 2026-12-16：窗口 config 改为 about:blank —— tauri 在 setup **之前**就创建窗口并
+            // 开始加载 URL，拦截注册晚于首个 index.html 请求会永远走网络。这里注册完再导航。
             #[cfg(windows)]
-            local_assets::install(app.handle());
+            {
+                fe_update::init_log(app.handle());
+                local_assets::install(app.handle());
+                if let Some(w) = app.get_webview_window("main") {
+                    let url = server_config::app_entry(&app.package_info().version.to_string());
+                    fe_update::log(&format!("[x8][local-fe] 首帧导航 → {url}"));
+                    match url.parse() {
+                        Ok(u) => {
+                            if let Err(e) = w.navigate(u) {
+                                fe_update::log(&format!("[x8][local-fe] 首帧导航失败: {e}"));
+                            }
+                        }
+                        Err(e) => {
+                            fe_update::log(&format!("[x8][local-fe] 入口 URL 非法: {e}"))
+                        }
+                    }
+                } else {
+                    fe_update::log("[x8][local-fe] main 窗口缺失，未导航");
+                }
+            }
+            #[cfg(windows)]
+            fe_update::spawn(app.handle().clone());
             // 2026-11-06：本地落盘 HTTP 服务（绕开 WebView2 IPC 大包「发了不回」）
             save_http_start(app.handle().clone());
             // 2026-11-16：组件自主更新（不依赖前端点页签触发，见函数注释）
@@ -9415,24 +9897,24 @@ fn main() {
                     }
                     // 检查更新：发事件给前端，复用 checkUpdBoth 的进度条/静默升级 UI（manual=true）
                     "check_updates" => { evq::push(&app, "x8-tray-check-updates", serde_json::json!(null)); }
-                    // 2026-11-07 老8 二报「托盘退出仍无反应」：上面的 600ms 硬退兜底
-                    // 和 kill_rustdesk_procs() 写在**同一线程**，一旦 kill 卡在管道 EOF
-                    // （见 win_run_capture_to 注释），app.exit(0) 与 process::exit(0)
-                    // 两条路一起走不到 → 进程永远不退。改为并行看门狗：菜单事件一到
-                    // 就起一个独立线程计时，800ms 后无条件硬退（≈原 120ms 让位 +
-                    // 600ms 兜底窗口，不再受清理动作阻塞影响）。
+                    // 2026-12-17 老8 报「托盘退出很慢」：原 800ms 硬退兜底先调 stop_all_fast()
+                    // 再 process::exit —— stop_all_fast 是外部 crate 内部若阻塞（HTTP/IPC 超时），
+                    // 硬退永远排不上号。process::exit 必须完全独立，到点直接强杀进程，不受任何
+                    // 清理函数阻塞。kill_rustdesk_procs/stop_all_fast/h.exit 全部丢后台并行，
+                    // 900ms 硬退是唯一兜底。
                     "quit" => {
-                        std::thread::spawn(|| {
-                            std::thread::sleep(std::time::Duration::from_millis(800));
-                            // P1-3：800ms 硬退兜底同样要收插件。
-                            wx_sidecar::stop_all_fast();
+                        let h = app.clone();
+                        // 最外层硬退定时器：900ms 后无条件 kill，不受任何清理阻塞影响
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(900));
                             std::process::exit(0);
                         });
-                        let h = app.clone();
+                        // 软退清理线程：并行跑，失败/超时都不要紧
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_millis(120));
                             kill_rustdesk_procs();
-                            h.exit(0);
+                            wx_sidecar::stop_all_fast();
+                            let _ = h.exit(0);
                         });
                     }
                     _ => {}
