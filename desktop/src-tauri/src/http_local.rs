@@ -804,10 +804,63 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            // AppKit 硬性要求面板在主线程创建 → 投到主线程弹，HTTP 线程在这里等结果。
+            let app2 = app.clone();
+            let safe2 = safe.clone();
+            let ext2 = ext.clone();
+            let dir2 = dir.to_string_lossy().to_string();
+            let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+            let dispatched = app2.run_on_main_thread(move || {
+                let _ = tx.send(crate::mac_pick::pick_save_path(&safe2, &ext2, &dir2));
+            });
+            if dispatched.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return save_http_reply(
+                    &mut s, 200, &cors,
+                    "{\"ok\":false,\"error\":\"pick_dispatch_failed\"}",
+                );
+            }
+            let picked = match rx.recv_timeout(std::time::Duration::from_secs(600)) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return save_http_reply(
+                        &mut s, 200, &cors,
+                        "{\"ok\":false,\"error\":\"pick_timeout\"}",
+                    );
+                }
+            };
+            match picked {
+                Some(p) => {
+                    let target = std::path::PathBuf::from(&p);
+                    if let Some(par) = target.parent() {
+                        let _ = std::fs::create_dir_all(par);
+                    }
+                    let mut moved = std::fs::rename(&tmp, &target).is_ok();
+                    if !moved {
+                        moved = std::fs::copy(&tmp, &target).is_ok();
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    if !moved {
+                        let body = serde_json::json!({ "ok": false, "error": "无法写入所选位置" }).to_string();
+                        return save_http_reply(&mut s, 500, &cors, &body);
+                    }
+                    let body = serde_json::json!({ "ok": true, "path": p, "cancelled": false }).to_string();
+                    return save_http_reply(&mut s, 200, &cors, &body);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&tmp);
+                    let body = serde_json::json!({ "ok": false, "error": "cancelled", "cancelled": true }).to_string();
+                    return save_http_reply(&mut s, 200, &cors, &body);
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = std::fs::remove_file(&tmp);
-            // mac/linux 暂不接原生另存为（跨端无法验证）→ 前端回落「保存到下载目录」
+            // linux 暂不接原生另存为（跨端无法验证）→ 前端回落「保存到下载目录」
             let body = serde_json::json!({ "ok": false, "error": "saveas_unsupported" }).to_string();
             return save_http_reply(&mut s, 200, &cors, &body);
         }

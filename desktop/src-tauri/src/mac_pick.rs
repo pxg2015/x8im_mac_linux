@@ -19,7 +19,7 @@
 //   · 只做「选文件」，不读写文件内容（字节由前端再走 /readfile 取，与 Windows 同链路）
 // ============================================================================
 
-use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel};
+use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel};
 use objc2_foundation::{NSArray, NSString, NSURL};
 // objc2-foundation 0.3.2 把 MainThreadMarker 挪到了 objc2 根，旧路径留了 deprecated 再导出。
 // 与 wry 0.57 用的是同一个类型（就是 objc2::MainThreadMarker），这里显式豁免弃用告警。
@@ -93,4 +93,40 @@ pub(crate) fn pick_files(want_img: bool) -> Result<Vec<(String, u64)>, String> {
         }
     }
     Ok(out)
+}
+
+// ============================================================================
+// macOS「另存为」NSSavePanel —— 2026-12-23
+// ----------------------------------------------------------------------------
+// 起因：Win 走 PowerShell SaveFileDialog，mac 此前在 /saveas 直接回 saveas_unsupported →
+// 前端回落「保存到下载目录」，用户反馈「mac 另存没有跳出目录让用户选」。
+// 复用 NSOpenPanel 同一套 objc2 进程内调用（不碰 shell / osascript，满足 CI GATE1
+// 「客户端不得编排外部命令」红线）。
+// 返回：Some(用户选的绝对路径)；用户取消 = None。
+// ⚠️ 必须在主线程调用（AppKit 硬性要求），由 http_local.rs 用 run_on_main_thread 调度。
+// ============================================================================
+pub(crate) fn pick_save_path(suggest_name: &str, _ext: &str, init_dir: &str) -> Option<String> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return None;
+    };
+
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setTitle(Some(&NSString::from_str("邦信 - 另存为")));
+    panel.setCanCreateDirectories(true);
+    panel.setCanSelectHiddenExtension(true);
+    panel.setNameFieldStringValue(&NSString::from_str(suggest_name));
+
+    if !init_dir.is_empty() && std::path::Path::new(init_dir).is_dir() {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(init_dir));
+        panel.setDirectoryURL(Some(&url));
+    }
+
+    let ok: NSModalResponse = panel.runModal();
+    if ok != NSModalResponseOK {
+        return None; // 用户取消
+    }
+    let url = panel.URL()?;
+    let p = url.path()?;
+    let path = p.to_string();
+    if path.is_empty() { None } else { Some(path) }
 }
