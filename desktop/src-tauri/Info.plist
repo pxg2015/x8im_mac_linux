@@ -63,5 +63,13 @@
   </array>
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
+  <!-- 本地落盘服务（127.0.0.1:47615..47624）：WKWebView 需放行本地明文 HTTP，
+       否则 /ping 与 /saveas 会被 ATS 静默拦掉 → 「另存为」弹不出文件夹、默默存进 downfiles。
+       仅放行本地网络，不设 NSAllowsArbitraryLoads（外网仍强制 HTTPS）。 -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
