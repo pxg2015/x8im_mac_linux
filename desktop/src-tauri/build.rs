@@ -177,6 +177,8 @@ fn main() {
             // 2026-11-16 IPC 卡死定性探针（同步/异步双 ping，只回不卡）
             "x8_ping",
             "x8_ping_async",
+            // 2026-12-23 Mac 另存为原生 IPC 通道
+            "mac_save_as",
         ]),
     );
     if let Err(e) = tauri_build::try_build(attrs) {
@@ -190,13 +192,19 @@ fn main() {
     // 不污染构建脚本（RUSTFLAGS 全局注入会让 build scripts 因缺 winpthread 而链接失败）。
     // 顺序：垫片 .o 必须排在其引用的 nanosleep 所属 libpthread.a 之前，否则静态库已被关闭、
     // 无法回溯解析；故垫片后再重新列出 libpthread.a 让链接器重扫。
+    // 2026-12-23：仅 GNU 链需要（MSVC 链没有 libpthread.a / nanosleep），按目标三元组过滤。
     #[cfg(target_os = "windows")]
     {
-        println!("cargo:rustc-link-arg=E:/AI/X8_Im/x8im/desktop/src-tauri/nanosleep64_shim.o");
-        println!("cargo:rustc-link-arg=-l:libpthread.a");
-        // 2026-11-03：w64devkit(gcc 16.2) 的 libpthread.a 现已自带 nanosleep64 强符号，
-        // 与上方垫片强定义撞车（multiple definition）。两者实现完全相同（均转调 nanosleep），
-        // 故容让重复定义、由链接器取首个（垫片）即可，行为无差；原补丁保留不动。
-        println!("cargo:rustc-link-arg=-Wl,--allow-multiple-definition");
+        let target = std::env::var("TARGET").unwrap_or_default();
+        if target.contains("windows-gnu") {
+            println!("cargo:rustc-link-arg=E:/AI/X8_Im/x8im/desktop/src-tauri/nanosleep64_shim.o");
+            println!("cargo:rustc-link-arg=-l:libpthread.a");
+            println!("cargo:rustc-link-arg=-Wl,--allow-multiple-definition");
+        } else if target.contains("windows-msvc") {
+            // MSVC 链：禁止生成 pdb（Cargo.toml 的 strip=true 对 MSVC 链接器无效，
+            // 默认会生成 pdb 并内嵌调试信息，导致 exe 从 12MB 膨胀到 18MB）
+            println!("cargo:rustc-link-arg=/DEBUG:NONE");
+            println!("cargo:rustc-link-arg=/INCREMENTAL:NO");
+        }
     }
 }
