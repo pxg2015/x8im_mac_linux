@@ -67,10 +67,11 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             label: apple-silicon
-            runner: macos-26
+            runner: macos-15-intel
             rustdesk: rustdesk-1.5.0-aarch64.dmg
           - target: x86_64-apple-darwin
             label: intel
+            runner: macos-15-intel
             rustdesk: rustdesk-1.5.0-x86_64.dmg
     env:
       RUST_BACKTRACE: "1"
