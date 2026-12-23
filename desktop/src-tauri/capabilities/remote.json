@@ -1,6 +1,6 @@
 {
   "identifier": "remote-x8im",
-  "description": "允许 im.x8fde.com 页面调用 X8.IM 客户端本地命令",
+  "description": "允许配置的站点域名页面调用 X8.IM 客户端本地命令（远程域通配，运行时按 server.json 校验导航）",
   "windows": [
     "main",
     "fde-float",
@@ -8,7 +8,9 @@
   ],
   "remote": {
     "urls": [
-      "https://im.x8fde.com/*"
+      "https://*/*",
+      "http://127.0.0.1/*",
+      "http://localhost/*"
     ]
   },
   "permissions": [
@@ -128,6 +130,7 @@
     "allow-autostart-get",
     "allow-autostart-set",
     "allow-x8-ping",
-    "allow-x8-ping-async"
+    "allow-x8-ping-async",
+    "allow-mac-save-as"
   ]
 }
