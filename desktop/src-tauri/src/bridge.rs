@@ -217,9 +217,8 @@ pub(crate) fn x8bridge_dispatch(
             updater::win_upd_snooze(ou32("hours"));
             Ok(json!(null))
         }
-        "linux_self_update" => bridge_to_json(tauri::async_runtime::block_on(
-            linux_self_update(app.clone()),
-        )),
+        "linux_self_update" => bridge_to_json(linux_self_update(app.clone())),
+        "window_shake" => window_shake(app.clone()).map(|_| json!(null)),
         "screen_clip_grab" => bridge_to_json(tauri::async_runtime::block_on(screen_clip_grab(
             ou64("timeoutMs").or_else(|| ou64("timeout_ms")),
         ))),

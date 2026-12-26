@@ -2218,8 +2218,11 @@ async fn p2p_sc_close(id: u32) -> Result<(), String> {
     Ok(())
 }
 
+// 2026-12-26：必须是同步 fn —— 远程域（https://im.x8fde.com/app/）下 async 命令的 IPC
+// 会永久 pending（不进函数体、不 reject），旧版 async 实现导致 Linux 点「一键升级」
+// 既无日志、无下载也无报错。真实工作放后台线程，立即返回 accepted，前端轮询 mac_upd_status。
 #[tauri::command]
-async fn linux_self_update(app: tauri::AppHandle) -> Result<String, String> {
+fn linux_self_update(app: tauri::AppHandle) -> Result<String, String> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = app;
@@ -2227,19 +2230,18 @@ async fn linux_self_update(app: tauri::AppHandle) -> Result<String, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        // 2026-11-04：AppImage 版改走 tauri-plugin-updater 静默通道（插件按 APPIMAGE
-        // 环境变量定位待替换文件，下载 .AppImage.tar.gz → 验签 → 原地替换 → 重启）。
-        // 不弹 pkexec、不需要用户输密码；deb/rpm 仍走下面那条包管理器路径。
+        // AppImage 版走 tauri-plugin-updater 静默通道（下载 .AppImage.tar.gz → 验签 → 原地替换 → 重启）
         if std::env::var_os("APPIMAGE").is_some() {
-            return crate::mac_updater::mac_self_update(app.clone());
+            return crate::mac_updater::mac_self_update(app);
         }
+        // deb/rpm：后台下载 + pkexec 提权安装，失败原因回写 mac_upd_status 供前端可见
         let _ = app;
-        // tauri 2 的 spawn_blocking 返回 JoinHandle<Result<T, tauri::Error>>（1.6.39 首轮 CI 实测：
-        // 直接 .await 得到 Result<Result<String,String>, tauri::Error>，mismatched types）。
-        // 故先 map_err 成 String 再 ? 拆一层，与命令签名 Result<String, String> 对齐。
-        tauri::async_runtime::spawn_blocking(linux_self_update_blocking)
-            .await
-            .map_err(|e| format!("升级线程异常: {e}"))?
+        std::thread::spawn(|| {
+            if let Err(e) = linux_self_update_blocking() {
+                crate::mac_updater::linux_report("failed", &e);
+            }
+        });
+        Ok("accepted".to_string())
     }
 }
 
@@ -8858,6 +8860,159 @@ fn flash_taskbar(w: &tauri::WebviewWindow) {
     }
 }
 
+/// ① 跨端先 show + unminimize + set_focus（藏托盘 / 最小化 / 被遮挡都能回来）；
+/// ② Windows 对主窗 HWND 做原生位移抖动（~1s，±16px，20 步递减）+ 精确归位，
+///    最大化态临时还原再抖、抖完恢复，否则 Windows 忽略最大化窗口位移；
+///    macOS 同节奏经 run_on_main_thread 派发 set_position（AppKit 只能主线程调），
+///    全屏态跳过位移避免破坏 Space，Dock 图标 criticalRequest 弹跳到获焦为止；
+/// ③ 置顶保持在最前约 4 秒再释放（Win 前台锁下瞬时 TOPMOST→NOTOPMOST 会被立刻盖回去），
+///    不同人连续抖动由 SHAKE_SEQ 保证只有最新一次负责解除置顶；
+/// ④ 末尾 Win FlashWindowEx / Mac Dock 弹跳。前端同时播 #app 强抖 + 全屏亮闪。
+static SHAKE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAKE_ANIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[tauri::command]
+fn window_shake(app: tauri::AppHandle) -> Result<(), String> {
+    let Some(w) = app.get_webview_window("main") else {
+        return Err("主窗口未找到".to_string());
+    };
+    // 先把窗口「打开 + 还原 + 聚焦」，非 Windows 也至少能做到提至最前
+    let _ = w.show();
+    let _ = w.unminimize();
+    let _ = w.set_focus();
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::Ordering;
+        use tauri::{PhysicalPosition, Position};
+        // AppKit 调用必须在主线程（见 fde_float_show_nokey 注释）：
+        // 所有 set_position / set_always_on_top 经 run_on_main_thread 派发，
+        // 动画循环在后台线程按 50ms 步进，不阻塞主线程 UI。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app0, w0) = (app.clone(), w.clone());
+        let seq = SHAKE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        app0.run_on_main_thread(move || {
+            let pos = w0.outer_position().ok().map(|p| (p.x, p.y));
+            let max = w0.is_maximized().unwrap_or(false);
+            let full = w0.is_fullscreen().unwrap_or(false);
+            if max && !full {
+                let _ = w0.unmaximize();
+            }
+            let _ = w0.set_always_on_top(true);
+            let _ = w0.request_user_attention(Some(UserAttentionType::Critical));
+            let _ = tx.send((pos, max, full));
+        });
+        let Ok((Some((ox, oy)), was_max, full)) = rx.recv_timeout(std::time::Duration::from_secs(2)) else {
+            return Ok(());
+        };
+        std::thread::spawn(move || {
+            if !full {
+                let _anim = SHAKE_ANIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if SHAKE_SEQ.load(Ordering::SeqCst) == seq {
+                    // 与 Windows 同节奏（1s / 20 步递减），归位精确还原
+                    const DX: [i32; 20] = [16, -15, 14, -13, 11, -10, 9, -8, 6, -5, 4, -3, 2, -2, 1, -1, 1, -1, 0, 0];
+                    const DY: [i32; 20] = [6, -6, 5, -5, 4, -4, 3, -3, 2, -2, 1, -1, 1, -1, 0, 0, 0, 0, 0, 0];
+                    for i in 0..DX.len() {
+                        if SHAKE_SEQ.load(Ordering::SeqCst) != seq { break }
+                        let (app1, w1) = (app.clone(), w.clone());
+                        let (x, y) = (ox + DX[i], oy + DY[i]);
+                        app1.run_on_main_thread(move || {
+                            let _ = w1.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+                        });
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    let (tx2, rx2) = std::sync::mpsc::channel();
+                    let (app2, w2) = (app.clone(), w.clone());
+                    app2.run_on_main_thread(move || {
+                        let _ = w2.set_position(Position::Physical(PhysicalPosition::new(ox, oy)));
+                        let _ = tx2.send(());
+                    });
+                    let _ = rx2.recv_timeout(std::time::Duration::from_secs(2));
+                    if was_max {
+                        let (app3, w3) = (app.clone(), w.clone());
+                        app3.run_on_main_thread(move || { let _ = w3.maximize(); });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(3000));
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(4000));
+            }
+            // 只有最新一次抖动负责解除置顶（连抖不互相打断）
+            if SHAKE_SEQ.load(Ordering::SeqCst) == seq {
+                let (app4, w4) = (app.clone(), w.clone());
+                app4.run_on_main_thread(move || { let _ = w4.set_always_on_top(false); });
+            }
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = w.request_user_attention(Some(UserAttentionType::Critical));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, FlashWindowEx, GetWindowRect, IsIconic, IsZoomed,
+            SetForegroundWindow, SetWindowPos, ShowWindow, FLASHWINFO, FLASHW_ALL,
+            FLASHW_TIMERNOFG, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWMAXIMIZED,
+        };
+        // windows-sys 0.59 未导出 SWP_NOACTIVATE（同 upd_ui.rs 口径）
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        // HWND 裸指针非 Send → 以 usize 跨线程传递（同窗口生命周期内有效）
+        let hwnd_raw = w.hwnd().map_err(|e| format!("获取主窗 HWND 失败: {e}"))?.0 as usize;
+        let seq = SHAKE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::spawn(move || unsafe {
+            let hwnd = hwnd_raw as *mut core::ffi::c_void;
+            let was_max = IsZoomed(hwnd) != 0;
+            if was_max || IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            // 保持 TOPMOST 约 4s：绕过 Win 前台锁，确保窗口真的「在最前面」；
+            // HWND_NOTOPMOST 释放后仍位于普通窗口最上层，不会永久钉住。
+            let zf = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, zf);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            // 串行抖动动画，避免不同人连抖时互相打断导致窗口回不到原位
+            {
+                let _anim = SHAKE_ANIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if SHAKE_SEQ.load(Ordering::SeqCst) == seq {
+                    let mut rc: RECT = std::mem::zeroed();
+                    if GetWindowRect(hwnd, &mut rc) != 0 {
+                        let (ox, oy) = (rc.left, rc.top);
+                        // 只动位置，不改尺寸/Z 序/激活态；与前端 CSS x8ShakeWin 同节奏（1s）
+                        const DX: [i32; 20] = [16, -15, 14, -13, 11, -10, 9, -8, 6, -5, 4, -3, 2, -2, 1, -1, 1, -1, 0, 0];
+                        const DY: [i32; 20] = [6, -6, 5, -5, 4, -4, 3, -3, 2, -2, 1, -1, 1, -1, 0, 0, 0, 0, 0, 0];
+                        for i in 0..DX.len() {
+                            if SHAKE_SEQ.load(Ordering::SeqCst) != seq { break }
+                            SetWindowPos(hwnd, std::ptr::null_mut(), ox + DX[i], oy + DY[i], 0, 0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        SetWindowPos(hwnd, std::ptr::null_mut(), ox, oy, 0, 0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    if was_max {
+                        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                    }
+                    // 抖动 ~1s + 再保持 3s = 置顶 4s
+                    std::thread::sleep(std::time::Duration::from_millis(3000));
+                }
+            }
+            if SHAKE_SEQ.load(Ordering::SeqCst) == seq {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, zf | SWP_NOACTIVATE);
+            }
+            let mut f: FLASHWINFO = std::mem::zeroed();
+            f.cbSize = std::mem::size_of::<FLASHWINFO>() as u32;
+            f.hwnd = hwnd;
+            f.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+            FlashWindowEx(&f);
+        });
+    }
+    Ok(())
+}
+
 /// 任务栏闪烁诊断日志（2026-10-23）：两路 API（Tauri 通道 + 原生 FlashWindowEx）都无观感
 /// 效果，必须把 API 现场落盘才能区分是「被系统忽略」还是「闪错了窗口」。
 /// 写到 %LOCALAPPDATA%\BangXin\flash_debug.log，仅追加、不做轮转（诊断完即可撤掉）。
@@ -11770,6 +11925,7 @@ fn main() {
             p2p_sc_close,
             // 2026-10-26 Linux 应用内升级（下载本架构 deb/rpm → pkexec 安装 → 自动重启）
             linux_self_update,
+            window_shake,
             // 2026-11-02 macOS 静默升级：Rust 进程内调 tauri-plugin-updater 的原生通道
             //（远程域下前端 async 插件命令 IPC 永久 pending，取不到 rid，故必须走 Rust 侧）
             mac_updater::mac_self_update,

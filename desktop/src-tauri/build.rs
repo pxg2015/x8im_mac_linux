@@ -99,6 +99,7 @@ fn main() {
             "install_rustdesk",
             // 2026-10-26 Linux 应用内升级（同款 pkexec 链路；Windows/mac 恒返回错误）
             "linux_self_update",
+            "window_shake",
             // 2026-11-02 macOS 静默升级（恢复）：Rust 进程内调 tauri-plugin-updater 原生通道，
             // 独立端点 latest-mac.json；Windows/Linux 恒返回错误
             "mac_self_update",
