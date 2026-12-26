@@ -2512,34 +2512,86 @@ async fn close_rustdesk() {
 // 结束：assist_tailremote_stop —— `tailremote stop` + `direct rotate-token`（一次性 URL 即刻作废）。
 // 平台：host CLI 仅 Windows（迁移口径只做 Windows 被控）；viewer 窗口三平台通用。
 
+///  suppresses console window on Windows; no-op on unix
 #[cfg(windows)]
+fn tr_cmd_quiet(c: &mut Command) { c.creation_flags(0x0800_0000); }
+#[cfg(not(windows))]
+fn tr_cmd_quiet(_c: &mut Command) {}
+
+/// 定位 TailRemote CLI / host 可执行文件（三端统一入口）。
+/// Windows 仍是官方安装器路径；mac/linux 走邦信按需下载到用户目录的官方包，不要求 root。
 fn tailremote_cli() -> Result<std::path::PathBuf, String> {
-    let out = Command::new("cmd").args(["/c", "where", "tailremote"])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| format!("查找 tailremote 失败: {e}"))?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    for line in s.lines() {
-        let p = line.trim();
-        if p.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(p).exists() {
-            return Ok(std::path::PathBuf::from(p));
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd").args(["/c", "where", "tailremote"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("查找 tailremote 失败: {e}"))?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        for line in s.lines() {
+            let p = line.trim();
+            if p.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(p).exists() {
+                return Ok(std::path::PathBuf::from(p));
+            }
         }
+        // 2026-12-24：随包/运行期安装后 PATH 不会在已运行进程里刷新 → 直接探官方默认安装位
+        let pf = std::path::PathBuf::from(r"C:\Program Files\TailRemote\TailRemote.exe");
+        if pf.is_file() {
+            return Ok(pf);
+        }
+        Err("TailRemote 未安装：请先安装（约 0.5MB，见 https://tailremote.com/download ），安装后重试".to_string())
     }
-    // 2026-12-24：随包/运行期安装后 PATH 不会在已运行进程里刷新 → 直接探官方默认安装位
-    let pf = std::path::PathBuf::from(r"C:\Program Files\TailRemote\TailRemote.exe");
-    if pf.is_file() {
-        return Ok(pf);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(dir) = macos_assist_cache_dir() {
+            let app = dir.join("bin").join("mac").join("TailRemote.app");
+            if let Some(exe) = macos_bundle_exe(&app) {
+                return Ok(exe);
+            }
+        }
+        if let Some(exe) = macos_bundle_exe(std::path::Path::new("/Applications/TailRemote.app")) {
+            return Ok(exe);
+        }
+        if let Some(p) = tr_which("tailremote") {
+            return Ok(p);
+        }
+        Err("TailRemote 未安装：点「接受」时会自动下载约 0.5MB 官方包，请重试".to_string())
     }
-    Err("TailRemote 未安装：请先安装（约 0.5MB，见 https://tailremote.com/download ），安装后重试".to_string())
+    #[cfg(target_os = "linux")]
+    {
+        let local = bangxin_user_dir().join("assist").join("bin").join("linux").join("tailremote");
+        if local.is_file() {
+            return Ok(local);
+        }
+        let home_bin = std::env::var("HOME").ok()
+            .map(|h| std::path::Path::new(&h).join(".local/bin/tailremote"))
+            .unwrap_or_default();
+        if home_bin.is_file() {
+            return Ok(home_bin);
+        }
+        if let Some(p) = tr_which("tailremote") {
+            return Ok(p);
+        }
+        Err("TailRemote 未安装：点「接受」时会自动下载约 0.35MB 官方包，请重试".to_string())
+    }
 }
 
-#[cfg(windows)]
+#[cfg(unix)]
+fn tr_which(name: &str) -> Option<std::path::PathBuf> {
+    let out = Command::new("/usr/bin/which").arg(name).output().ok()?;
+    if !out.status.success() { return None; }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let p = s.lines().next()?.trim();
+    if p.is_empty() { None } else { Some(std::path::PathBuf::from(p)) }
+}
+
 fn tailremote_run_timeout(exe: &std::path::Path, args: &[&str], timeout_ms: u64) -> Result<String, String> {
     use std::io::Read;
     use std::process::Stdio;
-    let mut child = Command::new(exe)
-        .args(args)
-        .creation_flags(0x0800_0000)
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    tr_cmd_quiet(&mut cmd);
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2569,19 +2621,16 @@ fn tailremote_run_timeout(exe: &std::path::Path, args: &[&str], timeout_ms: u64)
     }
 }
 
-#[cfg(windows)]
 fn tailremote_run_checked(exe: &std::path::Path, args: &[&str]) -> Result<String, String> {
     // 2026-12-24 1.7.81：本机实测 status ~2.4s，慢机器/面板异常时 >3s（p510 1.7.80
     // 踩中 3000ms 超时，清残留后仍超时）。放宽到 8s 给慢机器足够响应窗口。
     tailremote_run_timeout(exe, args, 8000)
 }
 
-#[cfg(windows)]
 fn tailremote_run(exe: &std::path::Path, args: &[&str]) -> String {
     tailremote_run_timeout(exe, args, 6000).unwrap_or_default()
 }
 
-#[cfg(windows)]
 fn tailremote_pick_urls(s: &str) -> Vec<String> {
     // 2026-12-24 实测（p510 1.7.72 报「未取到 URL」）：TailRemote 的直连 URL 不在
     // 「URL:」行（Headscale 下该行恒为 (unavailable)，因为它要 Tailscale SaaS 的 ts.net
@@ -2630,7 +2679,6 @@ fn tailremote_pick_urls(s: &str) -> Vec<String> {
     out
 }
 
-#[cfg(windows)]
 fn tailremote_pick_url(s: &str) -> Option<String> {
     tailremote_pick_urls(s).into_iter().next()
 }
@@ -2686,7 +2734,77 @@ async fn assist_tailremote_install() -> Result<(), String> {
             Ok(())
         }
         #[cfg(not(windows))]
-        { Err("TailRemote host 仅支持 Windows".into()) }
+        {
+            // 2026-12-26：三端同步被控能力。按需从自有下载中转拉官方 TailRemote 包到用户目录，
+            // 不要求管理员权限、不随客户端安装包变大，且避开 github.com 国内直连不稳定。
+            let (url, dest): (String, std::path::PathBuf) = {
+                #[cfg(target_os = "macos")]
+                {
+                    let dir = macos_assist_cache_dir()
+                        .ok_or("HOME 不可读，无法定位远程协助组件目录")?
+                        .join("bin").join("mac");
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("创建远程协助组件目录失败：{e}"))?;
+                    ("https://im.x8fde.com/x8/x8im_dl.php?f=TailRemote-mac-arm64.zip".into(),
+                     dir.join("TailRemote-mac-arm64.zip"))
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+                    let dir = bangxin_user_dir().join("assist").join("bin").join("linux");
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("创建远程协助组件目录失败：{e}"))?;
+                    (format!("https://im.x8fde.com/x8/x8im_dl.php?f=TailRemote-linux-{arch}.tar.gz"),
+                     dir.join(format!("TailRemote-linux-{arch}.tar.gz")))
+                }
+            };
+            let st = Command::new("/usr/bin/curl")
+                .args(["-L", "--fail", "-s", "--max-time", "180", "-o"])
+                .arg(&dest)
+                .arg(&url)
+                .status()
+                .map_err(|e| format!("下载 TailRemote 失败：{e}"))?;
+            if !st.success() {
+                let _ = std::fs::remove_file(&dest);
+                return Err("TailRemote 组件下载失败，请检查网络后重试".into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // ditto 保留 .app 内 Versions/Current 符号链接与签名（官方 install.sh 同款）
+                let dir = dest.parent().unwrap_or(std::path::Path::new("/tmp"));
+                let st = Command::new("/usr/bin/ditto")
+                    .args(["-x", "-k"])
+                    .arg(&dest)
+                    .arg(dir)
+                    .status()
+                    .map_err(|e| format!("解压 TailRemote 失败：{e}"))?;
+                let _ = std::fs::remove_file(&dest);
+                if !st.success() || macos_bundle_exe(&dir.join("TailRemote.app")).is_none() {
+                    return Err("TailRemote 解压失败或包不完整，请重试".into());
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let dir = dest.parent().unwrap_or(std::path::Path::new("/tmp"));
+                let st = Command::new("/usr/bin/tar")
+                    .args(["-xzf"])
+                    .arg(&dest)
+                    .arg("-C")
+                    .arg(dir)
+                    .status()
+                    .map_err(|e| format!("解压 TailRemote 失败：{e}"))?;
+                let _ = std::fs::remove_file(&dest);
+                use std::os::unix::fs::PermissionsExt;
+                let exe = dir.join("tailremote");
+                let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+                if !st.success() || !exe.is_file()
+                    || !dir.join("web").join("index.html").is_file()
+                {
+                    return Err("TailRemote 解压失败或缺少 web 资源，请重试".into());
+                }
+            }
+            Ok(())
+        }
     })
     .await
     .map_err(|e| format!("{e}"))?
@@ -2695,12 +2813,22 @@ async fn assist_tailremote_install() -> Result<(), String> {
 /// 收掉 TailRemote 进程（2026-12-24 老8 定口径：软件随邦信一次装好，文件常驻磁盘；
 /// 平时内存里零进程，远程会话需要时由邦信按需拉起，用完只关进程、不卸载程序）。
 /// 会话结束 stop 链与邦信退出兜底都走这里；下次远程 start 直接复用已装好的 exe，零弹窗零 UAC。
-#[cfg(windows)]
 fn tailremote_kill_procs_blocking() {
-    let _ = Command::new("taskkill.exe")
-        .args(["/IM", "TailRemote.exe", "/F", "/T"])
-        .creation_flags(0x0800_0000)
-        .output();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill.exe")
+            .args(["/IM", "TailRemote.exe", "/F", "/T"])
+            .creation_flags(0x0800_0000)
+            .output();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/pkill").args(["-x", "TailRemote"]).output();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("/usr/bin/pkill").args(["-x", "tailremote"]).output();
+    }
 }
 
 #[tauri::command]
@@ -2835,7 +2963,72 @@ async fn assist_tailremote_start() -> Result<String, String> {
         }
         #[cfg(not(windows))]
         {
-            Err("TailRemote 被控端暂仅支持 Windows（迁移方案 v2 口径）".to_string())
+            use std::process::Stdio;
+            use std::time::Duration;
+            let exe = tailremote_cli()?;
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                return Err("Linux 远程协助仅支持 Wayland 会话（当前不是 Wayland 桌面），请切换后重试".into());
+            }
+            // mac/linux 的 status 首行分别为 "Status: Ready / Action required" 与 "Status: Running"
+            let is_up = |s: &str| -> bool {
+                let norm = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                norm.contains("Status: Ready")
+                    || norm.contains("Status: Action required")
+                    || norm.contains("Status: Running")
+            };
+            let mut status = tailremote_run_checked(&exe, &["status"]).unwrap_or_default();
+            if !is_up(&status) {
+                #[cfg(target_os = "macos")]
+                {
+                    // CLI 的 start --headless 内部以 open -g -a --args --headless 拉起纯 host，
+                    // 并等到本地 API 127.0.0.1:17581 就绪（最多 15s），不会弹面板窗口。
+                    let _ = tailremote_run_timeout(&exe, &["start", "--headless"], 25000);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // 无需 root 装 systemd 服务：前台 host 以 --headless --direct 分离拉起，
+                    // stdout/stderr 丢弃避免管道占满；会话结束由 stop + kill 回收。
+                    let mut cmd = Command::new(&exe);
+                    let web_dir = bangxin_user_dir().join("assist").join("bin").join("linux").join("web");
+                    cmd.arg("up").args(["--headless", "--direct", "--web-dir"])
+                        .arg(&web_dir);
+                    tr_cmd_quiet(&mut cmd);
+                    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                }
+                let mut ready = false;
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(300));
+                    status = tailremote_run(&exe, &["status"]);
+                    if is_up(&status) { ready = true; break; }
+                }
+                if !ready {
+                    return Err(format!(
+                        "TailRemote host 启动超时（{exe:?}；最后 status：{}）",
+                        status.trim().chars().take(300).collect::<String>()
+                    ));
+                }
+            }
+            let _ = tailremote_run(&exe, &["direct", "on"]);
+            std::thread::sleep(Duration::from_millis(400));
+            let st2 = tailremote_run(&exe, &["status"]);
+            let mut urls = tailremote_pick_urls(&st2);
+            if urls.is_empty() {
+                urls = tailremote_pick_urls(&status);
+            }
+            if urls.is_empty() {
+                #[cfg(target_os = "macos")]
+                if st2.contains("Screen Recording") || st2.contains("Accessibility") {
+                    return Err("TailRemote 需要 macOS「屏幕录制」与「辅助使用」权限，请在 系统设置 → 隐私与安全性 中开启后重试".into());
+                }
+                return Err(format!(
+                    "TailRemote 已启动但未取到直连 URL：{}",
+                    st2.trim().chars().take(200).collect::<String>()
+                ));
+            }
+            VIEWER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
+            ASSIST_HOST_ON.store(true, std::sync::atomic::Ordering::Release);
+            Ok(urls.join(" "))
         }
     })
     .await
@@ -2886,6 +3079,13 @@ fn tailremote_stop_sync(app: &tauri::AppHandle) {
         // 用完即关（2026-12-24 老8 定口径）：软件随邦信一次装好、文件常驻磁盘；
         // 会话结束只收掉进程（平时内存零进程），绝不卸载程序 —— 下次远程直接复用，
         // 不再弹「组件安装」也不再要 UAC。
+        tailremote_kill_procs_blocking();
+    }
+    #[cfg(not(windows))]
+    if let Ok(exe) = tailremote_cli() {
+        // rotate-token 让一次性 URL 即刻作废，再停 host 进程
+        let _ = tailremote_run(&exe, &["direct", "rotate-token"]);
+        let _ = tailremote_run(&exe, &["stop"]);
         tailremote_kill_procs_blocking();
     }
 }
@@ -3398,9 +3598,16 @@ struct AssistRdpState {
 
 #[tauri::command]
 fn assist_rdp_state() -> AssistRdpState {
-    AssistRdpState {
-        in_rdp: win_has_rdp_session(),
-        rdp_client: win_has_rdp_client(),
+    #[cfg(windows)]
+    {
+        AssistRdpState {
+            in_rdp: win_has_rdp_session(),
+            rdp_client: win_has_rdp_client(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        AssistRdpState { in_rdp: false, rdp_client: false }
     }
 }
 
