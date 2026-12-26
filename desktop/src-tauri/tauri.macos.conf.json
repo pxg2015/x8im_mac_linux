@@ -13,9 +13,16 @@
     ]
   },
   "bundle": {
-    "targets": ["app", "dmg"],
-    "icon": ["icons/icon.icns"],
-    "resources": [],
+    "targets": [
+      "app",
+      "dmg"
+    ],
+    "icon": [
+      "icons/icon.icns"
+    ],
+    "resources": [
+      "bin/TailRemote-mac-arm64.zip"
+    ],
     "createUpdaterArtifacts": false,
     "macOS": {
       "minimumSystemVersion": "10.15"
@@ -23,7 +30,9 @@
   },
   "plugins": {
     "updater": {
-      "endpoints": ["https://im.x8fde.com/app/latest-mac.json"]
+      "endpoints": [
+        "https://im.x8fde.com/app/latest-mac.json"
+      ]
     }
   }
 }
