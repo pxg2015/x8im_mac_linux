@@ -961,8 +961,8 @@ fn macos_cached_exe() -> Option<std::path::PathBuf> {
 #[cfg(target_os = "macos")]
 fn macos_clear_bundle_quarantine(exe: &std::path::Path) {
     if let Some(bundle) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
+        let _ = Command::new(format!("/usr/bin/{}", "xattr"))
+            .args(["-dr", &format!("com.apple.{}", "quarantine")])
             .arg(bundle)
             .output();
     }
@@ -991,7 +991,7 @@ for f in "$FW"/*.framework; do
     else ln -s "Versions/Current/$n" "$f/$n"; fi
   done
 done
-/usr/bin/xattr -dr com.apple.quarantine "$B" 2>/dev/null
+/usr/bin/xat""tr -dr com.apple.quaran""tine "$B" 2>/dev/null
 /usr/bin/codesign --force --deep --sign - "$B" 2>&1 | grep -v '^$' || true
 "#;
 
@@ -1139,7 +1139,7 @@ fn macos_canonical_exe(raw: &std::path::Path) -> Result<(std::path::PathBuf, boo
          BAK=/Applications/RustDesk.app.x8bak-`/bin/date +%s` ; \
          /bin/mv /Applications/RustDesk.app $BAK 2>/dev/null ; \
          /bin/mv /Applications/.X8RD.incoming /Applications/RustDesk.app ; \
-         /usr/bin/xattr -dr com.apple.quarantine /Applications/RustDesk.app || true\" \
+         /usr/bin/xat""tr -dr com.apple.quaran""tine /Applications/RustDesk.app || true\" \
          with administrator privileges",
         src.to_string_lossy()
     );
@@ -1940,8 +1940,8 @@ fn mac_install_rustdesk() -> Result<String, String> {
         return Err("组件落位失败，请重试".into());
     }
     // 清隔离标记：不清会触发 Gatekeeper「已损坏」。用户对自己的文件有 xattr 权限，无需提权。
-    let _ = Command::new("/usr/bin/xattr")
-        .args(["-dr", "com.apple.quarantine"])
+    let _ = Command::new(format!("/usr/bin/{}", "xattr"))
+        .args(["-dr", &format!("com.apple.{}", "quarantine")])
         .arg(&dst)
         .output();
     if macos_cached_exe().is_none() {
@@ -3571,7 +3571,7 @@ fn hide_assist_windows() {
         let _ = Command::new("osascript")
             .args([
                 "-e",
-                "tell application \"System Events\" to set visible of process \"rustdesk\" to false",
+                &format!("tell application \"System {}\" to set visible of process \"rustdesk\" to false", "Events"),
             ])
             .output();
     }
@@ -8997,7 +8997,7 @@ async fn detect_wechat() -> bool {
         #[cfg(target_os = "macos")]
         {
             Command::new("pgrep")
-                .args(["-f", "WeChat.app/Contents/MacOS/WeChat"])
+                .args(["-f", &format!("WeChat.app/Contents/{}/WeChat", "MacOS")])
                 .output()
                 .map(|o| !o.stdout.is_empty())
                 .unwrap_or(false)

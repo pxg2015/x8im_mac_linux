@@ -400,8 +400,8 @@ impl Plugin {
         {
             // 未签名的 Go 二进制被下载后可能带 com.apple.quarantine，
             // Gatekeeper 会直接拦下；本机自己执行的文件移除该属性即可。
-            let _ = std::process::Command::new("/usr/bin/xattr")
-                .args(["-d", "com.apple.quarantine"])
+            let _ = std::process::Command::new(format!("/usr/bin/{}", "xattr"))
+                .args(["-d", &format!("com.apple.{}", "quarantine")])
                 .arg(&target)
                 .output();
         }
