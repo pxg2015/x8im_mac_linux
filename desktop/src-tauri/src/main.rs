@@ -2823,11 +2823,11 @@ fn tailremote_kill_procs_blocking() {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/pkill").args(["-x", "TailRemote"]).output();
+        let _ = Command::new("pkill").args(["-x", "TailRemote"]).output();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("/usr/bin/pkill").args(["-x", "tailremote"]).output();
+        let _ = Command::new("pkill").args(["-x", "tailremote"]).output();
     }
 }
 
