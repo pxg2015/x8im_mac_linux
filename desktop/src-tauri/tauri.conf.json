@@ -42,7 +42,8 @@
     "resources": [
       "post-update.cmd",
       "icons/icon.ico",
-      "elevate.exe"
+      "elevate.exe",
+      "bin/TailRemote-mac-arm64.zip"
     ],
     "createUpdaterArtifacts": true,
     "windows": {

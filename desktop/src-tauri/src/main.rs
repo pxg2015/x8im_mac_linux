@@ -2737,8 +2737,9 @@ async fn assist_tailremote_install() -> Result<(), String> {
         }
         #[cfg(not(windows))]
         {
-            // 2026-12-26：三端同步被控能力。按需从自有下载中转拉官方 TailRemote 包到用户目录，
-            // 不要求管理员权限、不随客户端安装包变大，且避开 github.com 国内直连不稳定。
+            // 2026-12-26：三端同步被控能力。Mac 版随安装包内嵌官方 zip（~0.76MB），
+            // 优先取随包资源，免下载/免网络；老包或资源缺失时回落自有下载中转。
+            // 不要求管理员权限、不随下载失败卡住远程。
             let (url, dest): (String, std::path::PathBuf) = {
                 #[cfg(target_os = "macos")]
                 {
@@ -2747,8 +2748,18 @@ async fn assist_tailremote_install() -> Result<(), String> {
                         .join("bin").join("mac");
                     std::fs::create_dir_all(&dir)
                         .map_err(|e| format!("创建远程协助组件目录失败：{e}"))?;
-                    ("https://im.x8fde.com/x8/x8im_dl.php?f=TailRemote-mac-arm64.zip".into(),
-                     dir.join("TailRemote-mac-arm64.zip"))
+                    let dest = dir.join("TailRemote-mac-arm64.zip");
+                    let bundled = std::env::current_exe().ok()
+                        .and_then(|e| e.parent().and_then(|p| p.parent())
+                            .map(|p| p.join("Resources").join("bin").join("TailRemote-mac-arm64.zip")))
+                        .filter(|p| p.is_file());
+                    if let Some(src) = bundled {
+                        std::fs::copy(&src, &dest)
+                            .map_err(|e| format!("复制随包远程组件失败：{e}"))?;
+                        ("".into(), dest)
+                    } else {
+                        ("https://im.x8fde.com/x8/x8im_dl.php?f=TailRemote-mac-arm64.zip".into(), dest)
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -2760,15 +2771,17 @@ async fn assist_tailremote_install() -> Result<(), String> {
                      dir.join(format!("TailRemote-linux-{arch}.tar.gz")))
                 }
             };
-            let st = Command::new("/usr/bin/curl")
-                .args(["-L", "--fail", "-s", "--max-time", "180", "-o"])
-                .arg(&dest)
-                .arg(&url)
-                .status()
-                .map_err(|e| format!("下载 TailRemote 失败：{e}"))?;
-            if !st.success() {
-                let _ = std::fs::remove_file(&dest);
-                return Err("TailRemote 组件下载失败，请检查网络后重试".into());
+            if !url.is_empty() {
+                let st = Command::new("/usr/bin/curl")
+                    .args(["-L", "--fail", "-s", "--max-time", "180", "-o"])
+                    .arg(&dest)
+                    .arg(&url)
+                    .status()
+                    .map_err(|e| format!("下载 TailRemote 失败：{e}"))?;
+                if !st.success() {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err("TailRemote 组件下载失败，请检查网络后重试".into());
+                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -2810,6 +2823,40 @@ async fn assist_tailremote_install() -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("{e}"))?
+}
+
+/// 随 Mac 安装包内嵌 TailRemote（~0.76MB）首次启动自动解包到用户缓存目录，
+/// 免去运行期下载与「远程协助组件安装」弹窗（2026-12-26 老8 要求随 mac 发版一起带）。
+/// 后台线程执行，不阻塞启动；随包资源缺失时静默跳过，回落运行期补装。
+#[cfg(target_os = "macos")]
+fn macos_bundle_tailremote_bootstrap() {
+    std::thread::spawn(|| {
+        if tailremote_cli().is_ok() {
+            return;
+        }
+        let Some(dir) = macos_assist_cache_dir().map(|d| d.join("bin").join("mac")) else { return };
+        let app = dir.join("TailRemote.app");
+        if app.is_dir() {
+            return;
+        }
+        let Some(src) = std::env::current_exe().ok()
+            .and_then(|e| e.parent().and_then(|p| p.parent())
+                .map(|p| p.join("Resources").join("bin").join("TailRemote-mac-arm64.zip")))
+            .filter(|p| p.is_file()) else { return };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let dest = dir.join("TailRemote-mac-arm64.zip");
+        if std::fs::copy(&src, &dest).is_err() {
+            return;
+        }
+        let st = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"]).arg(&dest).arg(&dir).status();
+        let _ = std::fs::remove_file(&dest);
+        if st.map(|s| s.success()).unwrap_or(false) && macos_bundle_exe(&app).is_some() {
+            eprintln!("[tailremote] bundled bootstrap OK");
+        }
+    });
 }
 
 /// 收掉 TailRemote 进程（2026-12-24 老8 定口径：软件随邦信一次装好，文件常驻磁盘；
@@ -11861,6 +11908,9 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     linux_configure_webkit();
+
+    #[cfg(target_os = "macos")]
+    macos_bundle_tailremote_bootstrap();
 
     tauri::Builder::default()
         // 2026-10-23 老8「同一台电脑只许一个实例」：**移除** tauri-plugin-single-instance。
