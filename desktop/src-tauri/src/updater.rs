@@ -51,7 +51,9 @@ extern "system" {
 #[cfg(windows)]
 const SW_SHOWNORMAL: i32 = 1;
 
-const LATEST_URL: &str = "https://im.x8fde.com/app/latest.json";
+fn latest_url() -> String {
+    crate::server_config::get().latest_json()
+}
 
 /// 启动后首次检查的延迟。60 秒太长（用户打开就想升），8 秒足够等网络栈就绪。
 const FIRST_CHECK_SECS: u64 = 8;
@@ -390,7 +392,7 @@ fn run(app: &tauri::AppHandle, why: &str) -> Result<String, String> {
     beat.fire(app, Phase::Checking, 0, 0, true);
     upd_log(&format!("[updater] ①检查 latest.json（当前 {cur}，来源 {why}）"));
 
-    let json = http_text(LATEST_URL)?;
+    let json = http_text(&latest_url())?;
     let v: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| format!("latest.json 解析失败: {e}"))?;
     let ver = v
@@ -516,11 +518,45 @@ fn run(app: &tauri::AppHandle, why: &str) -> Result<String, String> {
     // 故意不 finish —— 本进程随后会被 updater-task.cmd 的 taskkill 带走，窗口随之消失，
     // 正好接上「自动重启」，中间不留真空。
     let installing = crate::upd_ui::NativeProgress::open_installing(&ver);
+    // 触发前清掉上一轮残留标记，下面轮询读到的才是本次任务写的
+    let started_path = ctx.updates.join("task-started.txt");
+    let _ = std::fs::remove_file(&started_path);
     match crate::apply_patch_task(&ctx) {
         Ok(()) => {
             upd_log("[updater] ⑤已触发静默安装任务（/S /UPDATE /R，无向导）");
-            // 保留 installing：drop 只 detach 线程，窗口留在屏幕上等 taskkill 收尾
-            drop(installing);
+            // 🔴 2026-12-19：看门狗。原实现触发完就留窗不管，计划任务被安全软件拦 /
+            //   WSH 被禁用 / 任务未真正执行时，旧进程永远活着、窗口永久停在 95%，无报错。
+            //   ① 15s 内没见 task-started.txt → 判定任务没接手，提权直跑安装包兜底；
+            //   ② 见到标记后 25s 本进程仍存活 → taskkill 没生效，同样兜底；
+            //   ③ 兜底也失败 → 关窗并报错，不再永久卡死。
+            let mut started = started_path.exists();
+            let t0 = Instant::now();
+            while !started && t0.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(300));
+                started = started_path.exists();
+            }
+            if started {
+                upd_log("[updater] ⑤已见 task-started.txt，安装器接管；观察 25s 是否结束本进程");
+                let t1 = Instant::now();
+                while t1.elapsed() < Duration::from_secs(25) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                upd_log("[updater] ⑤25s 后本进程仍存活（taskkill 未生效），改走提权直跑安装包兜底");
+            } else {
+                upd_log("[updater] ⑤15s 内未见 task-started.txt（计划任务未接手），改走提权直跑安装包兜底");
+                // 尽力结束可能半启动的任务，避免它稍后醒来与提权安装并发
+                let _ = crate::win_run_capture("schtasks", &["/End", "/TN", ctx.name]);
+            }
+            match crate::elevate_run_setup(&path) {
+                Ok(()) => {
+                    // 保留 installing：drop 只 detach 线程，窗口留在屏幕上等 taskkill 收尾
+                    drop(installing);
+                }
+                Err(e) => {
+                    installing.finish();
+                    return Err(format!("安装未启动，提权兜底也失败: {e}"));
+                }
+            }
         }
         Err(e) => {
             // 回退向导：此时用户要看 NSIS 向导，先把「正在安装」小窗收掉，避免两层窗口打架

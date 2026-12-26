@@ -110,6 +110,8 @@ pub struct WxMessage {
     pub media_path: String,
     /// 群消息发言人昵称（content 前缀「昵称:\n」，归档时单独存列）；空表示取不到。
     pub sender_name: String,
+    /// 链接消息的原始 URL（从 appmsg XML 解出）；非链接为空串。
+    pub link_url: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -160,6 +162,7 @@ pub fn conversations(app: &AppHandle, limit: i64) -> Result<Vec<WxConversation>,
     //            无关注名单（老用户）→ 保持原行为显示全部
     let has_follow = has_table(&c, "wx_follow");
     let sub_sql = if has_follow {
+        // 外层 UNION 包装，保证空群也能显示
         r#"(
             SELECT m.talker,
                    COALESCE(NULLIF(ct.remark,''), NULLIF(ct.display_name,''),
@@ -198,6 +201,7 @@ pub fn conversations(app: &AppHandle, limit: i64) -> Result<Vec<WxConversation>,
              GROUP BY m.talker"#.to_string()
     };
     let sql = format!(
+        // 外层统一排序 + 客户关联 + LIMIT，两种场景字段口径一致
         "SELECT x.talker, x.nm, x.is_group, {cust_col} AS customer,
                 x.last_at, x.cnt, x.avatar
            FROM ({sub_sql}) x
@@ -326,18 +330,20 @@ pub fn messages(
     let rows = st
         .query_map(refs.as_slice(), |r| {
             let raw: String = r.get(6)?;
-            let (kind, text) = classify(&raw, &r.get::<_, String>(8)?);
+            let media: String = r.get(8)?;
+            let cl = classify(&raw, &media);
             Ok(WxMessage {
                 id: r.get(0)?,
                 talker: r.get(1)?,
                 talker_name: wx_disp_name(&r.get::<_, String>(2)?, &r.get::<_, String>(9)?, &r.get::<_, String>(1)?),
                 is_group: r.get::<_, i64>(3)? != 0,
                 sender_id: r.get(4)?,
-                kind,
-                text,
+                kind: cl.kind,
+                text: cl.text,
                 create_time: r.get(7)?,
-                media_path: r.get(8)?,
+                media_path: media,
                 sender_name: r.get(10)?,
+                link_url: cl.link,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -572,39 +578,122 @@ pub fn status(app: &AppHandle) -> Result<WxStatusView, String> {
 
 /// 去掉微信 XML 包裹与「昵称:\n」前缀，返回可读文本。
 /// 与插件 archive.ExtractText / classifyMessage 的口径一致（简版）：
-/// 客户端只负责列表展示，媒体型消息统一显示占位文案。
+/// 客户端只负责列表展示，媒体型消息统一显示占位文案；
+/// 链接/文件卡片（appmsg）解析真实标题，避免列表只剩 `[链接]` 占位（2026-12-19）。
 fn clean_text(raw: &str) -> String {
     let s = raw.trim();
     if !s.starts_with('<') {
         return truncate(strip_prefix(s), 200);
     }
-    let kind = if s.contains("<img") {
-        "[图片]"
-    } else if s.contains("<videomsg") {
-        "[视频]"
-    } else if s.contains("<voicemsg") {
-        "[语音]"
-    } else if s.contains("<emoji") {
-        "[表情]"
-    } else if s.contains("<appmsg") {
-        "[链接/文件]"
-    } else if s.contains("<location") {
-        "[位置]"
-    } else if s.contains("<sysmsg") {
-        "[系统消息]"
+    let c = classify(s, "");
+    if c.kind == "link" || c.kind == "file" {
+        truncate(c.text, 200)
     } else {
-        "[消息]"
-    };
-    kind.to_string()
+        c.text
+    }
 }
 
-fn classify(raw: &str, media_path: &str) -> (String, String) {
+struct Classified {
+    kind: String,
+    text: String,
+    link: String,
+}
+
+fn xml_text(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.starts_with("<![CDATA[") && s.ends_with("]]>") && s.len() >= 12 {
+        s = &s[9..s.len() - 3];
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+        .trim()
+        .to_string()
+}
+
+fn xml_tag(xml: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    if let Some(a) = xml.find(&open) {
+        let rest = &xml[a + open.len()..];
+        if let Some(b) = rest.find(&close) {
+            return xml_text(&rest[..b]);
+        }
+    }
+    String::new()
+}
+
+fn classify(raw: &str, media_path: &str) -> Classified {
     let s = raw.trim();
     if !s.starts_with('<') {
-        return ("text".to_string(), truncate(strip_prefix(s), 4000));
+        return Classified {
+            kind: "text".to_string(),
+            text: truncate(strip_prefix(s), 4000),
+            link: String::new(),
+        };
     }
     // 媒体类只给占位文案：原件在本机微信目录，进度里不展示也不上传。
     let _ = media_path;
+    if s.contains("<appmsg") {
+        let ty = xml_tag(s, "type");
+        let mut title = xml_tag(s, "title");
+        let des = xml_tag(s, "des");
+        let mut url = xml_tag(s, "url");
+        if url.is_empty() { url = xml_tag(s, "lowurl"); }
+        let url = xml_text(&url);
+        let link = if url.starts_with("http://") || url.starts_with("https://") { url } else { String::new() };
+        if ty == "6" {
+            let t = if title.is_empty() { "[文件]".to_string() } else { title };
+            return Classified { kind: "file".to_string(), text: truncate(t, 200), link };
+        }
+        if ty == "57" {
+            return Classified { kind: "quote".to_string(), text: "[引用]".to_string(), link: String::new() };
+        }
+        // 2026-12-19：视频号（type 51）的 `<title>` 常是「当前版本不支持展示该内容…」、
+        // `<url>` 是 support 页面或 CDN 视频流，不能当网页链接；优先用 finderFeed 的昵称+描述。
+        if ty == "51" {
+            let nk = xml_tag(s, "nickname");
+            let desc = xml_tag(s, "desc");
+            let mut t = match (nk.is_empty(), desc.is_empty()) {
+                (false, false) => format!("{}：{}", nk, desc),
+                (false, true) => nk,
+                (true, false) => desc,
+                _ => String::new(),
+            };
+            if t.is_empty() {
+                if title.contains("当前版本不支持展示") { title.clear(); }
+                t = if title.is_empty() { "[视频号]".to_string() } else { title };
+            }
+            return Classified { kind: "link".to_string(), text: truncate(t, 200), link: String::new() };
+        }
+        // 链接卡片的标题可能为空（小程序 33 等），依次回退：
+        // 标题 → 描述 → 昵称/描述 → 类型占位，避免列表只剩「链接消息」看不出内容。
+        if title.contains("当前版本不支持展示") { title.clear(); }
+        if title.is_empty() { title = des; }
+        if title.is_empty() {
+            let nk = xml_tag(s, "nickname");
+            let desc = xml_tag(s, "desc");
+            title = match (nk.is_empty(), desc.is_empty()) {
+                (false, false) => format!("{}：{}", nk, desc),
+                (false, true) => nk,
+                (true, false) => desc,
+                _ => String::new(),
+            };
+        }
+        if title.is_empty() {
+            title = match ty.as_str() {
+                "51" => "[视频号]".to_string(),
+                "33" => "[小程序]".to_string(),
+                "87" => "[群公告]".to_string(),
+                "8" => "[表情]".to_string(),
+                _ => "[链接]".to_string(),
+            };
+        }
+        return Classified { kind: "link".to_string(), text: truncate(title, 200), link };
+    }
     let (kind, label) = if s.contains("<img") {
         ("image", "[图片]")
     } else if s.contains("<videomsg") {
@@ -613,14 +702,6 @@ fn classify(raw: &str, media_path: &str) -> (String, String) {
         ("voice", "[语音]")
     } else if s.contains("<emoji") {
         ("emoji", "[表情]")
-    } else if s.contains("<appmsg") {
-        if s.contains("<type>6<") {
-            ("file", "[文件]")
-        } else if s.contains("<type>57<") {
-            ("quote", "[引用]")
-        } else {
-            ("link", "[链接]")
-        }
     } else if s.contains("<location") {
         ("location", "[位置]")
     } else if s.contains("<sysmsg") {
@@ -628,7 +709,7 @@ fn classify(raw: &str, media_path: &str) -> (String, String) {
     } else {
         ("other", "[消息]")
     };
-    (kind.to_string(), label.to_string())
+    Classified { kind: kind.to_string(), text: label.to_string(), link: String::new() }
 }
 
 /// 微信群聊文本会带「发送者昵称:\n正文」前缀，展示时压成单行并保留昵称。
@@ -943,18 +1024,19 @@ pub async fn wx_pick_messages(
                 |r| {
                     let raw: String = r.get(6)?;
                     let media: String = r.get(8)?;
-                    let (kind, text) = classify(&raw, &media);
+                    let cl = classify(&raw, &media);
                     Ok(WxMessage {
                         id: r.get(0)?,
                         talker: r.get(1)?,
                         talker_name: r.get(2)?,
                         is_group: r.get::<_, i64>(3)? != 0,
                         sender_id: r.get(4)?,
-                        kind,
-                        text,
+                        kind: cl.kind,
+                        text: cl.text,
                         create_time: r.get(7)?,
                         media_path: media,
                         sender_name: r.get(9)?,
+                        link_url: cl.link,
                     })
                 },
             );
@@ -1018,44 +1100,144 @@ pub async fn wx_media_data(app: tauri::AppHandle, id: i64) -> Result<String, Str
             )
             .map_err(|e| format!("找不到消息 {id}：{e}"))?;
 
-        let mut apis: Vec<String> = Vec::new();
+        // (api, 成功后可回写 media_path 的本机路径)
+        let mut cands: Vec<(String, Option<String>)> = Vec::new();
         if lt == 47 || content.contains("<emoji") {
             if let Some(u) = emoji_cdn_url(&content) {
-                apis.push(format!("/api/emoji?url={}", pct_encode(&u)));
+                cands.push((format!("/api/emoji?url={}", pct_encode(&u)), None));
             }
         }
         if !media.is_empty() {
-            apis.push(format!("/api/media/view?path={}", pct_encode(&media)));
+            cands.push((
+                format!("/api/media/view?path={}", pct_encode(&media)),
+                Some(media.clone()),
+            ));
             if media.to_ascii_lowercase().ends_with(".dat") {
                 let stem = &media[..media.len() - 4];
                 for suf in ["_t.dat", "_h.dat"] {
                     let p = format!("{stem}{suf}");
                     if std::path::Path::new(&p).exists() {
-                        apis.push(format!("/api/media/view?path={}", pct_encode(&p)));
+                        cands.push((
+                            format!("/api/media/view?path={}", pct_encode(&p)),
+                            Some(p),
+                        ));
                     }
                 }
             }
         }
-        if apis.is_empty() {
-            return Err("这条消息没有可显示的图片".to_string());
+        // 2026-12-19 按需解析：旧归档消息 media_path 为空（归档时微信还没下载该图），
+        // 用户在电脑微信点开看过之后文件才落盘。微信 .dat 文件名与 XML md5 不是同一哈希，
+        // 必须走插件的 hardlink.db 索引，所以调插件 /api/media/resolve 现查一次。
+        if media.is_empty() {
+            let (talker, ts): (String, i64) = c
+                .query_row(
+                    "SELECT COALESCE(talker,''), COALESCE(create_time,0) FROM wx_messages WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_default();
+            let body = serde_json::json!({
+                "talker": talker, "type": lt, "content": content, "ts": ts, "local_id": 0
+            })
+            .to_string();
+            let call = || -> Result<Option<String>, String> {
+                let resp = crate::wx_sidecar::http_post("/api/media/resolve", &body, 20_000)?;
+                Ok(serde_json::from_str::<serde_json::Value>(&resp)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                    .filter(|s| !s.is_empty()))
+            };
+            let mut ps = call().unwrap_or(None);
+            if ps.is_none() {
+                // 插件旧版（无 resolve 端点）或 hardlink 索引未刷新：强制检查更新组件后重试
+                crate::upd_log("[wx] 按需解析未命中，强制检查/更新组件后重试一次");
+                let _ = crate::wx_updater::prepare(&app, true);
+                let _ = crate::wx_sidecar::ensure_started(&app);
+                ps = call().unwrap_or(None);
+                if ps.is_none() {
+                    ps = call().unwrap_or(None);
+                }
+            }
+            if let Some(ps) = ps {
+                cands.push((
+                    format!("/api/media/view?path={}", pct_encode(&ps)),
+                    Some(ps.clone()),
+                ));
+                // 原图可能是 wxgf 私有格式：把同 stem 的 _t/_h/.dat 一并加入候选，
+                // 主候选非图片时插件/Rust 都能回落到可显示的缩略图
+                if ps.to_ascii_lowercase().ends_with(".dat") {
+                    let stem = &ps[..ps.len() - 4];
+                    for suf in ["_t.dat", "_h.dat", ".dat"] {
+                        let p = format!("{stem}{suf}");
+                        if p != ps && std::path::Path::new(&p).exists() {
+                            cands.push((
+                                format!("/api/media/view?path={}", pct_encode(&p)),
+                                Some(p),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                crate::nav_report(&format!(
+                    "wx-resolve-empty id={} lt={} ts={} talker={} md5attr={:?}",
+                    id,
+                    lt,
+                    ts,
+                    talker,
+                    content
+                        .split("md5=\"")
+                        .nth(1)
+                        .and_then(|s| s.get(..32))
+                        .unwrap_or("")
+                ));
+            }
         }
-        for api in apis {
+        if cands.is_empty() {
+            return Err("电脑微信里找不到这张图（未下载或缓存已清理），请在微信里点开该图后再试"
+                .to_string());
+        }
+        let mut last_fail = String::new();
+        for (api, ok_path) in cands {
             let (bytes, ct) = match crate::wx_sidecar::http_get_bytes(&api, 25_000) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(e) => {
+                    last_fail = format!("http_err={e}");
+                    continue;
+                }
             };
             if !ct.starts_with("image/") || bytes.is_empty() {
-                continue; // 插件用 200 + application/json 说明 wxgf / 解密失败
+                // 插件用 200 + application/json 说明 wxgf / 解密失败
+                last_fail = format!(
+                    "non_image ct={ct} body={}",
+                    String::from_utf8_lossy(&bytes[..bytes.len().min(160)])
+                );
+                continue;
             }
             if bytes.len() > 3 * 1024 * 1024 {
                 return Err("图片过大，已跳过预览".to_string());
+            }
+            // 按需解析成功：把路径写回归档库，下次直接命中不再扫盘
+            if media.is_empty() {
+                if let Some(p) = ok_path {
+                    let _ = c.execute(
+                        "UPDATE wx_messages SET media_path=?1 WHERE id=?2",
+                        params![p, id],
+                    );
+                }
             }
             use base64::Engine;
             let mime = ct.split(';').next().unwrap_or("image/jpeg").trim();
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             return Ok(format!("data:{mime};base64,{b64}"));
         }
-        Err("该图片暂无法显示（微信私有格式或原文件已清理）".to_string())
+        crate::nav_report(&format!(
+            "wx-media-fail id={} lt={} media_empty={} last={}",
+            id,
+            lt,
+            media.is_empty(),
+            last_fail
+        ));
+        Err("电脑微信里找不到这张图（未下载或缓存已清理），请在微信里点开该图后再试".to_string())
     })
     .await
 }

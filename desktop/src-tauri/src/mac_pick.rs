@@ -103,9 +103,6 @@ pub(crate) fn pick_files(want_img: bool) -> Result<Vec<(String, u64)>, String> {
 // 这里复用 NSOpenPanel 同一套 objc2 进程内调用（不碰 shell / osascript，满足 CI GATE1
 // 「客户端不得编排外部命令」红线）。
 //
-
-// 复用 NSOpenPanel 同一套 objc2 进程内调用（不碰 shell / osascript，满足 CI GATE1
-// 「客户端不得编排外部命令」红线）。
 // 返回：Some(用户选的绝对路径)；用户取消 = None。
 // ⚠️ 必须在主线程调用（AppKit 硬性要求），由 http_local.rs 用 run_on_main_thread 调度。
 // ============================================================================
@@ -123,9 +120,6 @@ pub(crate) fn pick_save_path(suggest_name: &str, _ext: &str, init_dir: &str) -> 
     panel.setNameFieldStringValue(&NSString::from_str(suggest_name));
 
     // 初始目录：用户指定的保存目录；不存在则用 NSSavePanel 默认
-
-    panel.setNameFieldStringValue(&NSString::from_str(suggest_name));
-
     if !init_dir.is_empty() && std::path::Path::new(init_dir).is_dir() {
         let url = NSURL::fileURLWithPath(&NSString::from_str(init_dir));
         panel.setDirectoryURL(Some(&url));
@@ -143,6 +137,4 @@ pub(crate) fn pick_save_path(suggest_name: &str, _ext: &str, init_dir: &str) -> 
     } else {
         Some(path)
     }
-
-    if path.is_empty() { None } else { Some(path) }
 }

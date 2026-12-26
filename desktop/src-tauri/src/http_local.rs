@@ -118,12 +118,6 @@ fn pct_decode(s: &str) -> String {
 fn save_http_cors(origin: &str) -> String {
     // 站点域由 server_config 决定（生产 im.x8fde.com / 预发 stage.x8fde.com 都可）
     let allow = if crate::server_config::origin_allowed(origin) {
-
-    let allow = if origin.contains("im.x8fde.com")
-        || origin.contains("tauri.localhost")
-        || origin.contains("localhost")
-        || origin.is_empty()
-    {
         if origin.is_empty() { "*".to_string() } else { origin.to_string() }
     } else {
         "null".to_string()
@@ -206,11 +200,7 @@ fn save_http_handle(mut s: std::net::TcpStream, app: &tauri::AppHandle) -> std::
     }
 
     let cors = save_http_cors(&origin);
-    if origin.contains("im.x8fde.com")
-        || origin.contains("tauri.localhost")
-        || origin.contains("localhost")
-        || origin.is_empty()
-    {
+    if crate::server_config::origin_allowed(&origin) {
         // 放行
     } else {
         return save_http_reply(&mut s, 403, &cors, "{\"ok\":false,\"error\":\"bad_origin\"}");
