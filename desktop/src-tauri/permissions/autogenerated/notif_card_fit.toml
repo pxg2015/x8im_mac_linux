@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-notif-card-fit"
+description = "Enables the notif_card_fit command without any pre-configured scope."
+commands.allow = ["notif_card_fit"]
+
+[[permission]]
+identifier = "deny-notif-card-fit"
+description = "Denies the notif_card_fit command without any pre-configured scope."
+commands.deny = ["notif_card_fit"]

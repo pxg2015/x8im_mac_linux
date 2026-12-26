@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-assist-pick-viewer-url"
+description = "Enables the assist_pick_viewer_url command without any pre-configured scope."
+commands.allow = ["assist_pick_viewer_url"]
+
+[[permission]]
+identifier = "deny-assist-pick-viewer-url"
+description = "Denies the assist_pick_viewer_url command without any pre-configured scope."
+commands.deny = ["assist_pick_viewer_url"]

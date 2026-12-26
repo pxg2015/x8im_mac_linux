@@ -61,6 +61,7 @@ mod mac_wx_setup {
     }
 }
 
+mod fe_update;
 mod p2p_sidecar;
 mod mail;   // 2026-11-07 内置邮件（Rust 原生 IMAP/SMTP，方案 A）
 mod mail_cache; // 2026-11-08 客户端 SQLite 邮件缓存（清单/正文秒开）
@@ -69,7 +70,8 @@ mod wx_sidecar; // 2026-11-10 WX 消息插件（Go）的薄封装，转调 plugi
 mod wx_cache;   // 2026-11-10 本地微信消息库（mail.db 的 wx_* 表，客户端读写）
 mod signing;    // 2026-11-10 组件包三端共用验签（minisign，与 updater 同一把公钥）
 mod wx_updater; // 2026-11-10 wxgo 组件自动下载 / 自动更新 / 编译时间上报
-mod ipc_probe;  // 2026-11-16 IPC 卡死定性探针（双 ping + ENTER/EXIT 埋点，只观测不改业务）
+mod ipc_probe;
+mod server_config;  // 2026-11-16 IPC 卡死定性探针（双 ping + ENTER/EXIT 埋点，只观测不改业务）
 
 // 非 Windows：mac/linux 的升级走「下载新包手动装 / 系统包管理器」，
 // 不参与这套 Windows 自主升级状态机（它依赖 schtasks / NSIS / Win32 原生窗）。
@@ -2198,6 +2200,24 @@ fn win_has_rdp_session() -> bool {
     false
 }
 
+/// 2026-12-24：检测本机是否正在用远程桌面连别人（RDP 客户端活动）。
+/// tasklist 里出现 mstsc.exe 即视为有活动 RDP 客户端（正在连/刚连）。
+/// 这是「对方电脑正通过远程桌面连回本机」正反馈闭环的必要信号之一。
+#[cfg(windows)]
+fn win_has_rdp_client() -> bool {
+    let out = match Command::new("tasklist").creation_flags(0x0800_0000).output() {
+        Ok(o) => o,
+        Err(_) => return false,
+    };
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    text.lines().any(|l| l.contains("mstsc.exe"))
+}
+
+#[cfg(not(windows))]
+fn win_has_rdp_client() -> bool {
+    false
+}
+
 /// 2026-10-15 老8 定：对外拉起必须用品牌化 X8Assist.exe（托盘/窗口不露 RustDesk）。
 /// Windows：未装不回落便携版，直接报错提示重新安装/升级；非 Windows 维持内置客户端。
 #[cfg(windows)]
@@ -2254,6 +2274,906 @@ async fn open_rustdesk(_app: tauri::AppHandle, _target: String, _password: Optio
 /// 2026-10-16：async —— 内部 taskkill 阻塞调用移出主线程（同上）。
 #[tauri::command]
 async fn close_rustdesk() {}
+
+// ── TailRemote 连接层（2026-12-24 迁移方案 v2）────────────────────────
+// 被控端：assist_tailremote_start —— `tailremote direct on` + `start`（幂等，host 已在跑也返回 URL），
+//         返回带一次性 token 的 Direct URL（?token=），前端经 assist setconn 上报服务端。
+// 控制端：assist_open_viewer(url) —— WebView 独立窗口（link_preview_window 同套路），
+//         已存在则 navigate 复用（同一次远程不重复弹窗）。
+// 结束：assist_tailremote_stop —— `tailremote stop` + `direct rotate-token`（一次性 URL 即刻作废）。
+// 平台：host CLI 仅 Windows（迁移口径只做 Windows 被控）；viewer 窗口三平台通用。
+
+#[cfg(windows)]
+fn tailremote_cli() -> Result<std::path::PathBuf, String> {
+    let out = Command::new("cmd").args(["/c", "where", "tailremote"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("查找 tailremote 失败: {e}"))?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    for line in s.lines() {
+        let p = line.trim();
+        if p.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(p).exists() {
+            return Ok(std::path::PathBuf::from(p));
+        }
+    }
+    // 2026-12-24：随包/运行期安装后 PATH 不会在已运行进程里刷新 → 直接探官方默认安装位
+    let pf = std::path::PathBuf::from(r"C:\Program Files\TailRemote\TailRemote.exe");
+    if pf.is_file() {
+        return Ok(pf);
+    }
+    Err("TailRemote 未安装：请先安装（约 0.5MB，见 https://tailremote.com/download ），安装后重试".to_string())
+}
+
+#[cfg(windows)]
+fn tailremote_run_timeout(exe: &std::path::Path, args: &[&str], timeout_ms: u64) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(exe)
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut s = String::new();
+                if let Some(mut so) = child.stdout.take() {
+                    let _ = so.read_to_string(&mut s);
+                }
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = se.read_to_string(&mut s);
+                }
+                return Ok(s);
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("CLI 命令超时（{}ms）：{exe:?} {}", timeout_ms, args.join(" ")));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn tailremote_run_checked(exe: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    // 2026-12-24 1.7.81：本机实测 status ~2.4s，慢机器/面板异常时 >3s（p510 1.7.80
+    // 踩中 3000ms 超时，清残留后仍超时）。放宽到 8s 给慢机器足够响应窗口。
+    tailremote_run_timeout(exe, args, 8000)
+}
+
+#[cfg(windows)]
+fn tailremote_run(exe: &std::path::Path, args: &[&str]) -> String {
+    tailremote_run_timeout(exe, args, 6000).unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn tailremote_pick_urls(s: &str) -> Vec<String> {
+    // 2026-12-24 实测（p510 1.7.72 报「未取到 URL」）：TailRemote 的直连 URL 不在
+    // 「URL:」行（Headscale 下该行恒为 (unavailable)，因为它要 Tailscale SaaS 的 ts.net
+    // HTTPS 证书），而在 Direct 段下，形如「 - http://192.168.100.189:7444/t/ACQCQM」。
+    // 所以这里全文按空白分词抓 URL，不再要求整行开头就是 http。
+    let mut out: Vec<String> = Vec::new();
+    for tok in s.split_whitespace() {
+        let t = tok.trim_matches(|c: char| !c.is_ascii_graphic() || c == '<' || c == '>');
+        if !(t.starts_with("http://") || t.starts_with("https://")) || t.len() > 512 {
+            continue;
+        }
+        if !out.iter().any(|u| u == t) {
+            out.push(t.to_string());
+        }
+    }
+    // 优先级（稳定排序）：https（ts.net，有则最优）→ tailnet CGNAT 段 100.64.0.0/10
+    // （跨网可达）→ 其余（LAN/本机，仅同网可达）。控制端还会按序探测，这里只决定候选顺序。
+    let score = |u: &str| -> u8 {
+        if u.starts_with("https://") {
+            return 0;
+        }
+        if let Ok(p) = u.parse::<tauri::Url>() {
+            if let Some(h) = p.host_str() {
+                let parts: Vec<u32> = h
+                    .split('.')
+                    .filter_map(|x| x.parse::<u32>().ok())
+                    .collect();
+                if parts.len() == 4 {
+                    // 2026-12-24 尽可能 P2P：同局域网直连延迟最低，排最前（探测不可达会跳过）；
+                    // 其次 tailnet CGNAT 段（Tailscale/Headscale 直连，打洞失败才走 DERP 中继）。
+                    let lan = (parts[0] == 10)
+                        || (parts[0] == 172 && (16..=31).contains(&parts[1]))
+                        || (parts[0] == 192 && parts[1] == 168);
+                    if lan {
+                        return 1;
+                    }
+                    if parts[0] == 100 && (64..=127).contains(&parts[1]) {
+                        return 2;
+                    }
+                }
+            }
+        }
+        3
+    };
+    out.sort_by_key(|u| score(u));
+    out
+}
+
+#[cfg(windows)]
+fn tailremote_pick_url(s: &str) -> Option<String> {
+    tailremote_pick_urls(s).into_iter().next()
+}
+
+/// 运行期补装 TailRemote（2026-12-24 随包迁移）。
+/// 随包安装器 $INSTDIR\bin\TailRemote-Setup.exe（resources 带入；NSIS 钩子在安装期已跑，
+/// 但自动升级走 portable zip 补丁包不执行 NSIS 钩子 → 老机器升级后首次远程时在此补装）。
+/// 静默 /S；官方安装器 manifest=asInvoker，必须由提权上下文拉起 → 复用 elevate.exe+PowerShell。
+#[tauri::command]
+async fn assist_tailremote_install() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let installed = std::path::PathBuf::from(r"C:\Program Files\TailRemote\TailRemote.exe");
+            if installed.is_file() {
+                return Ok(()); // 已装，幂等
+            }
+            let setup = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|p| p.join("bin").join("TailRemote-Setup.exe")))
+                .filter(|p| p.is_file())
+                .ok_or("找不到随包安装器（安装目录 bin\\TailRemote-Setup.exe 缺失），请升级到最新版邦信")?;
+            let ps = format!(
+                "$p=Start-Process -FilePath '{}' -ArgumentList '/S' -Wait -PassThru; if ($p.ExitCode -ne 0) {{ exit $p.ExitCode }}; if (-not (Test-Path 'C:\\Program Files\\TailRemote\\TailRemote.exe')) {{ exit 87 }}; Stop-Process -Name TailRemote -Force -ErrorAction SilentlyContinue; Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'TailRemote' -ErrorAction SilentlyContinue; Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'TailRemote' -ErrorAction SilentlyContinue",
+                setup.to_string_lossy().replace('\'', "''")
+            );
+            let utf16: Vec<u8> = ps.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+            let enc = {
+                use base64::engine::general_purpose::STANDARD as B64;
+                use base64::Engine as _;
+                B64.encode(&utf16)
+            };
+            let elevate = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|p| p.join("elevate.exe")))
+                .unwrap_or_else(|| std::path::PathBuf::from("elevate.exe"));
+            let st = Command::new(&elevate)
+                .args([
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &enc,
+                ])
+                .status()
+                .map_err(|e| format!("提权安装 TailRemote 失败：{e}"))?;
+            if !st.success() {
+                return Err(
+                    "TailRemote 安装未完成（可能取消了系统授权）。可重试，或手动安装 TailRemote".into(),
+                );
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        { Err("TailRemote host 仅支持 Windows".into()) }
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
+}
+
+/// 收掉 TailRemote 进程（2026-12-24 老8 定口径：软件随邦信一次装好，文件常驻磁盘；
+/// 平时内存里零进程，远程会话需要时由邦信按需拉起，用完只关进程、不卸载程序）。
+/// 会话结束 stop 链与邦信退出兜底都走这里；下次远程 start 直接复用已装好的 exe，零弹窗零 UAC。
+#[cfg(windows)]
+fn tailremote_kill_procs_blocking() {
+    let _ = Command::new("taskkill.exe")
+        .args(["/IM", "TailRemote.exe", "/F", "/T"])
+        .creation_flags(0x0800_0000)
+        .output();
+}
+
+#[tauri::command]
+async fn assist_tailremote_start() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            // 白标（2026-12-24 老8 要求）：绝不能走 `tailremote start` —— 源码实证
+            // （cli/CliService.cpp runStart）它无条件 launchTrayDetached() 拉起托盘进程，
+            // 任务栏出现 TailRemote 图标。改用 headless 直启：
+            //   · `TailRemote.exe --host` = 无托盘/无面板的纯 host（Main.cpp --host 分支），
+            //     在用户会话内运行 → WGC 屏幕采集正常；
+            //   · `status` / `direct on` / `url` 是 127.0.0.1:17581 纯本地 API 调用，
+            //     源码确认不拉任何 UI。
+            let exe = tailremote_cli()?;
+            let host_exe = exe
+                .parent()
+                .map(|p| p.join("TailRemote.exe"))
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "未找到 TailRemote.exe（TailRemote 安装不完整），请重新接受以触发补装".to_string())?;
+
+            // 2026-12-24 实测（1.7.75 首测踩中，1.7.79 弹窗实证）：host 未运行时 CLI 的
+            // `status` 也会打印「Status:   Not running」（走 stderr，runStatus 源码实证）——
+            // contains("Status:") 恒真 → 永远不会真正拉起 --host；而 1.7.77 收紧成
+            // contains("Status: Ready") 后踩中 emitStatus 的空格填充（实际是
+            // 「Status:   Ready」/「Status:   Action required」，冒号后 3 个空格）→ 恒假 →
+            // host 明明 Ready 且 Direct URL 都出来了，却一直轮询到超时。
+            // 统一折叠空白再判据，只认「Status: Ready / Status: Action required」两态。
+            let is_up = |s: &str| {
+                let norm = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                norm.contains("Status: Ready") || norm.contains("Status: Action required")
+            };
+            // 2026-12-24 p510 踩中 os error 5：CLI 调用本身（无 breakaway flag）也被拒时，
+            // 是 TailRemote.exe 整体执行被拦（杀软/ACL），必须显式报出来而不是吞掉空串。
+            // 13:30 又踩中「本机命令超时」：output() 无超时，残留的 --host 进程占住本地 API
+            // 会让 status CLI 永久卡住 → 所有 CLI 调用统一 4s 限时，先清残留再重试一次。
+            let mut status = match tailremote_run_checked(&exe, &["status"]) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/IM", "TailRemote.exe"])
+                        .creation_flags(0x0800_0000)
+                        .status();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    tailremote_run_checked(&exe, &["status"]).map_err(|e2| {
+                        format!("TailRemote CLI 无法执行：{e}；清理残留后仍失败：{e2}。可能是本机 TailRemote 面板/本地服务卡住，或杀毒软件拦截；请关闭 TailRemote 窗口后重试，仍失败请将邦信与 TailRemote 加入白名单")
+                    })?
+                }
+            };
+            if !is_up(&status) {
+                // headless 直启 host：分离进程、不等待、无窗口（DETACHED_PROCESS |
+                // CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB）。
+                // p510 os error 5 实证（2026-12-24）：父进程（邦信）处于不允许 breakaway 的
+                // Job 里时，带 CREATE_BREAKAWAY_FROM_JOB 的 CreateProcess 直接
+                // ERROR_ACCESS_DENIED —— CLI 调用正常、唯独这一步炸。逐级降级：
+                // 去 breakaway → 隐藏 cmd 的 start 分离拉起（start 走 ShellExecute，
+                // 子进程落在 cmd 的隐藏控制台，同样无窗口）。
+                let host_spawn = |flags: u32| {
+                    Command::new(&host_exe)
+                        .arg("--host")
+                        .creation_flags(flags)
+                        .spawn()
+                };
+                let mut via = "full-flags";
+                host_spawn(0x0000_0008 | 0x0000_0200 | 0x0100_0000)
+                    .or_else(|e1| {
+                        if e1.raw_os_error() == Some(5) {
+                            via = "no-breakaway";
+                            host_spawn(0x0000_0008 | 0x0000_0200)
+                        } else {
+                            Err(e1)
+                        }
+                    })
+                    .or_else(|e2| {
+                        if e2.raw_os_error() == Some(5) {
+                            via = "cmd-start";
+                            Command::new("cmd")
+                                .args([
+                                    "/c",
+                                    "start",
+                                    "",
+                                    &host_exe.to_string_lossy(),
+                                    "--host",
+                                ])
+                                .creation_flags(0x0800_0000)
+                                .spawn()
+                        } else {
+                            Err(e2)
+                        }
+                    })
+                    .map_err(|e| {
+                        format!("TailRemote 启动失败：{e}（{host_exe:?}）。若反复出现，可能是杀毒软件拦截，请将邦信与 TailRemote 加入白名单或重装 TailRemote")
+                    })?;
+                // 单次 status 实测 ~2.4s（慢机器 6~8s）；前端 assist_tailremote_start
+                // 超时 60s：首次 status 最坏 8+0.3+8=16.3s，轮询 4×(0.3+6)=25.2s，
+                // direct on + status 最坏 12s → 总最坏 ~53.5s，必在 60s 内给出明确报错。
+                let mut ready = false;
+                for _ in 0..4 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    status = tailremote_run(&exe, &["status"]);
+                    if is_up(&status) {
+                        ready = true;
+                        break;
+                    }
+                }
+                if !ready {
+                    return Err(format!(
+                        "TailRemote host 启动超时（{via}，{host_exe:?}；最后 status：{}）",
+                        status.trim().chars().take(300).collect::<String>()
+                    ));
+                }
+            }
+            // direct on：幂等（已开也成功）；生效后重新取 status 里的直连 URL 列表
+            let _ = tailremote_run(&exe, &["direct", "on"]);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let st2 = tailremote_run(&exe, &["status"]);
+            let mut urls = tailremote_pick_urls(&st2);
+            if urls.is_empty() {
+                urls = tailremote_pick_urls(&status);
+            }
+            if urls.is_empty() {
+                return Err(format!(
+                    "TailRemote 已启动但未取到直连 URL：{}",
+                    st2.trim().chars().take(200).collect::<String>()
+                ));
+            }
+            // 2026-12-25：新会话开始时复位 stop 闸门并标记 host 在线（主窗关闭时要据此收尾）
+            VIEWER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
+            ASSIST_HOST_ON.store(true, std::sync::atomic::Ordering::Release);
+            // 返回全部候选（空格分隔）：LAN + tailnet 直连端点，控制端探测可达性后择优打开
+            Ok(urls.join(" "))
+        }
+        #[cfg(not(windows))]
+        {
+            Err("TailRemote 被控端暂仅支持 Windows（迁移方案 v2 口径）".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("TailRemote 线程异常：{e}"))?
+}
+
+/// 2026-12-25：viewer 停止中标志（防重复收窗；每次开新会话复位）。
+/// 每次开新会话（assist_open_viewer / assist_tailremote_start）复位。
+static VIEWER_STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 2026-12-25：本机被控端 TailRemote host 是否在线（assist_tailremote_start 成功置 true，
+/// tailremote_stop_sync 置 false）。主窗点 ✕ 藏托盘时据此判断要不要一并收掉远程会话。
+static ASSIST_HOST_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 2026-12-25：同步收掉 viewer 窗口 + TailRemote host（白屏自愈与正常结束共用同一出口）。
+fn tailremote_stop_sync(app: &tauri::AppHandle) {
+    if VIEWER_STOPPING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return; // 同一场会话只收一次
+    }
+    ASSIST_HOST_ON.store(false, std::sync::atomic::Ordering::Release);
+    // 2026-12-24：结束/取消同步 —— 无论哪一边点结束（经 WS 卡片变 ended → maybeCloseRustdesk
+    // → stopTailremote）或本机主动结束，控制端的「对方桌面」独立窗口（assist-viewer）必须一并收掉，
+    // 否则被控端都断开了，控制端还留着远程窗口（两边状态不同步）。
+    // 注意：assist_open_viewer 建的是独立 WebView 窗口，不走 session，只能显式 close/destroy。
+    if let Some(w) = app.get_webview_window("assist-viewer") {
+        // 2026-12-25：用 destroy 而非 close —— 程序化收窗不再触发 CloseRequested 分支，
+        // 避免主窗刚点 ✕ 藏到托盘又被 show_main 弹回来；用户点标题栏 ✕ 仍走 CloseRequested。
+        let _ = w.destroy();
+    }
+    #[cfg(windows)]
+    if let Ok(exe) = tailremote_cli() {
+        let _ = tailremote_run(&exe, &["stop"]);
+        // rotate-token：一次性 URL 即刻作废（会话结束回收闸）
+        let _ = tailremote_run(&exe, &["direct", "rotate-token"]);
+        // 白标自愈（2026-12-24）：删「开机自启」Run 键（HKCU 无需管理员，幂等）。
+        // 存量机器（装过官方安装器、勾了开机自启）第一次会话结束即清掉，
+        // 登录时不再自动弹 TailRemote 托盘/面板。
+        let _ = Command::new("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "TailRemote",
+                "/f",
+            ])
+            .creation_flags(0x0800_0000)
+            .output();
+        // 用完即关（2026-12-24 老8 定口径）：软件随邦信一次装好、文件常驻磁盘；
+        // 会话结束只收掉进程（平时内存零进程），绝不卸载程序 —— 下次远程直接复用，
+        // 不再弹「组件安装」也不再要 UAC。
+        tailremote_kill_procs_blocking();
+    }
+}
+
+#[tauri::command]
+async fn assist_tailremote_stop(app: tauri::AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || tailremote_stop_sync(&app)).await;
+}
+
+/// 2026-12-25：viewer 页面顶部悬浮条「✕ 结束远程」专用命令（最小 ACL 权限）。
+/// 外部 TailRemote 页面的 `window.close()` 被 WebView2 拦截（非脚本打开的窗口），
+/// 以前点它无反应、会话断后留下全屏无边框白屏；这里通过单命令 IPC 显式收窗并回收 host。
+#[tauri::command]
+async fn assist_viewer_close(app: tauri::AppHandle) {
+    tailremote_stop_sync(&app);
+    show_main(&app);
+}
+
+/// 2026-12-25：viewer 白屏/会话失活自愈看门狗。
+/// 2026-12-25 二次修复「远程窗口启动一会就自动关闭」：
+///   🔴 真因不是 5xx/抖动，而是**会话尚未建立时 `/api/sessions/<sid>/stats` 本来就返回 404**，
+///      旧版把开局 404 当成「会话已结束」，Rust 看门狗 12s+3×2.5s≈19.5s、注入 JS 更快
+///      （约 15s）各判一次死，把正在打洞/握手的窗口收掉。
+///   现改为：只有 stats 曾返回 2xx（`seen_live = true`，证明会话真的建过）之后，
+///   连续 3 次 404 才认定对端结束；标题未变判据同样只在 `seen_live` 后生效，
+///   杜绝「未连上就误关」。
+fn assist_viewer_watch(app: tauri::AppHandle) {
+    static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WATCHING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return; // 已有看门狗在跑，避免重复开窗/复用窗口时叠多线程
+    }
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut seen_live = false;
+        let mut miss = 0u8;
+        let mut blank = 0u8;
+        loop {
+            let Some(w) = app.get_webview_window("assist-viewer") else {
+                WATCHING.store(false, std::sync::atomic::Ordering::Release);
+                return;
+            };
+            if started.elapsed() < std::time::Duration::from_secs(12) {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                continue;
+            }
+            let Ok(u) = w.url() else {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                continue;
+            };
+            let segs: Vec<String> = u
+                .path_segments()
+                .map(|s| s.map(str::to_string).collect())
+                .unwrap_or_default();
+            let sid = segs
+                .iter()
+                .position(|s| s == "t")
+                .and_then(|i| segs.get(i + 1))
+                .cloned();
+            let stat = if let Some(sid) = sid {
+                reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(2))
+                    .build()
+                    .ok()
+                    .and_then(|c| {
+                        c.get(format!(
+                            "{}/api/sessions/{}/stats",
+                            u.origin().ascii_serialization(),
+                            sid
+                        ))
+                        .send()
+                        .ok()
+                        .map(|r| r.status())
+                    })
+            } else {
+                None
+            };
+            // 2xx = 会话确实建过（打洞/握手完成）；此前 404 是「还没建」而非「已结束」
+            if stat.map(|s| s.is_success()).unwrap_or(false) {
+                seen_live = true;
+            }
+            let gone = seen_live
+                && stat.map(|s| s == reqwest::StatusCode::NOT_FOUND).unwrap_or(false);
+            miss = if gone { miss.saturating_add(1) } else { 0 };
+            // 注入脚本在 stats 200 拿到 networkPath 后改标题；未建立会话前不据此判白屏
+            let not_booted = seen_live && w.title().unwrap_or_default() == "邦信远程 — 正在连接";
+            blank = if not_booted { blank.saturating_add(1) } else { 0 };
+            if miss >= 3 || blank >= 12 {
+                tailremote_stop_sync(&app);
+                show_main(&app);
+                WATCHING.store(false, std::sync::atomic::Ordering::Release);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+        }
+    });
+}
+
+/// TCP 探测 URL 可达性（1.5s 超时）：用于多候选直连 URL 择优。
+fn viewer_url_reachable(url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(parsed) = url.parse::<tauri::Url>() else { return false };
+    let Some(host) = parsed.host_str() else { return false };
+    let port = parsed
+        .port()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+    let Ok(addrs) = (host, port).to_socket_addrs() else { return false };
+    for a in addrs {
+        if std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(1500)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析被控端上报的候选直连 URL（空格分隔，LAN + tailnet/公网），做协议/长度/去重校验。
+fn viewer_urls_of(url: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for u in url.split_whitespace() {
+        if !(u.starts_with("http://") || u.starts_with("https://")) || u.len() > 512 {
+            continue;
+        }
+        if u.parse::<tauri::Url>().is_err() {
+            continue;
+        }
+        if !urls.iter().any(|x| x == u) {
+            urls.push(u.to_string());
+        }
+    }
+    urls
+}
+
+/// 控制端「复制地址用系统浏览器打开」（2026-12-25）：被控端上报的是全部候选
+/// （LAN 在前）。原先前端直接取第一个 → 异网用户复制到的是对方内网 IP 打不开。
+/// 这里复用远程窗同一套 TCP 探测，返回本机真正能连上的候选地址。
+#[tauri::command]
+async fn assist_pick_viewer_url(url: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let urls = viewer_urls_of(&url);
+        if urls.is_empty() {
+            return Err("无效地址".into());
+        }
+        let hit = urls.iter().find(|u| viewer_url_reachable(u)).cloned();
+        let reachable = hit.is_some();
+        let target = hit.unwrap_or_else(|| urls[0].clone());
+        Ok(serde_json::json!({
+            "ok": true,
+            "url": target,
+            "reachable": reachable,
+            "candidates": urls.len(),
+        }))
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
+}
+
+#[tauri::command]
+async fn assist_open_viewer(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    // 2026-12-24：被控端会上报多个直连候选（空格分隔，LAN + tailnet）。
+    // 探测可达性择优：同网命中 LAN（延迟最低），跨网自动跳过不可达的 LAN 落到 tailnet IP。
+    let urls = viewer_urls_of(&url);
+    if urls.is_empty() {
+        return Err("无效地址".into());
+    }
+    let fallback = urls.first().cloned();
+    let pick = if urls.len() > 1 {
+        tauri::async_runtime::spawn_blocking(move || urls.iter().find(|u| viewer_url_reachable(u)).cloned())
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    };
+    let target = pick.or(fallback).unwrap_or_default();
+    let parsed = target
+        .parse::<tauri::Url>()
+        .map_err(|e| format!("地址解析失败: {e}"))?;
+    VIEWER_STOPPING.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(win) = app.get_webview_window("assist-viewer") {
+        // 2026-12-25 老8 定：给邦信远程窗保留系统标题栏/边框（不再无框），最大化占满屏幕。
+        // 鼠标补偿由 assist_viewer_sync_origin 以 ClientToScreen 推客户区物理原点，带标题栏照样准。
+        let _ = win.set_decorations(true);
+        let _ = win.unminimize();
+        let _ = win.maximize();
+        let _ = win.navigate(parsed);
+        let _ = win.show();
+        let _ = win.set_focus();
+        assist_viewer_sync_origin(app.clone());
+        assist_viewer_watch(app.clone());
+        return Ok(());
+    }
+    let (mw, mh) = assist_local_monitor_logical(&app).unwrap_or((1200.0, 760.0));
+    let app_w = app.clone();
+    let w = tauri::WebviewWindowBuilder::new(&app, "assist-viewer", tauri::WebviewUrl::External(parsed))
+        // 初始标题与注入脚本改写后的标题不同，供 assist_viewer_watch 判定「白屏未渲染」
+        .title("邦信远程 — 正在连接")
+        .decorations(true)
+        // 🔴 2026-12-24 真机 0x8007139F（组或资源的状态不是执行请求操作的正确状态）：
+        // 主窗 args 来自 tauri.conf.json（additionalBrowserArgs 非空），代码 builder 不传 args 时
+        // wry 走默认 args → 同一 user data folder 里 Environment options 不一致 → 第二次建
+        // controller 必炸（同 fde-float 2026-11-17 踩过的坑）。给 viewer 独立 data_directory
+        // （独立 Environment）彻底隔离，与 pet-webview / notif-webview 同款解法。
+        .data_directory(bangxin_user_dir().join("assist-webview"))
+        .inner_size(mw, mh)
+        .min_inner_size(640.0, 400.0)
+        .initialization_script(ASSIST_VIEWER_NET_JS)
+        .build()
+        .map_err(|e| format!("新建远程窗口失败: {e}"))?;
+    // 最大化 = 全屏占满工作区且保留标题栏/边框（不是无框全屏 set_fullscreen）
+    let _ = w.maximize();
+    assist_viewer_sync_origin(app_w.clone());
+    assist_viewer_watch(app_w);
+    Ok(())
+}
+
+/// 本机主屏逻辑尺寸（CSS 像素）。
+fn assist_local_monitor_logical(app: &tauri::AppHandle) -> Option<(f64, f64)> {
+    let m = app.primary_monitor().ok().flatten()?;
+    let f = m.scale_factor();
+    let s = m.size();
+    Some((s.width as f64 / f, s.height as f64 / f))
+}
+
+/// viewer 客户区在屏幕上的原点（物理像素），供注入脚本做鼠标坐标补偿。
+/// 🔴 2026-12-25：不再除以 `w.scale_factor()` —— 注入脚本用 `clientX * devicePixelRatio`
+/// 得到物理像素，两端都用物理像素才能消掉 Rust 与 WebView2 DPI 口径不一致造成的残留偏移。
+#[cfg(target_os = "windows")]
+fn assist_viewer_client_origin(w: &tauri::WebviewWindow) -> Option<(f64, f64)> {
+    #[repr(C)]
+    struct Pt {
+        x: i32,
+        y: i32,
+    }
+    extern "system" {
+        fn ClientToScreen(hwnd: *mut std::ffi::c_void, pt: *mut Pt) -> i32;
+    }
+    let h = w.hwnd().ok()?.0;
+    let mut pt = Pt { x: 0, y: 0 };
+    unsafe {
+        if ClientToScreen(h, &mut pt) == 0 {
+            return None;
+        }
+    }
+    Some((pt.x as f64, pt.y as f64))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn assist_viewer_client_origin(_w: &tauri::WebviewWindow) -> Option<(f64, f64)> {
+    None
+}
+
+/// 🔴 2026-12-25 真机实测：TailRemote 会把远端光标像素坐标当本机屏幕坐标回写，
+/// 只有「发送的归一化坐标 = 本机屏幕坐标(物理像素) / 远端显示分辨率」时回写才落在光标原处；
+/// 窗口带标题栏/非 1:1 时每次回写都会偏移（-原点 或 按比例放大），表现为弹跳/抖动/下滑。
+/// 注入脚本据此把 clientX/clientY 补偿成屏幕坐标；这里持续把客户区原点(物理像素)推给它。
+fn assist_viewer_sync_origin(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut last = (f64::NAN, f64::NAN);
+        loop {
+            let Some(w) = app.get_webview_window("assist-viewer") else { return };
+            if let Some((x, y)) = assist_viewer_client_origin(&w) {
+                if (x - last.0).abs() > 0.01 || (y - last.1).abs() > 0.01 {
+                    last = (x, y);
+                    let _ = w.eval(&format!("window.__x8Org=[{x},{y}]"));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    });
+}
+
+/// 2026-12-24 老8 要求：卡片上要注明当前远程链路是 P2P 直连还是中继。
+/// TailRemote 页面每 5s 向 host 拉 `/api/sessions/<id>/stats`，响应里的 networkPath
+/// 就是真实链路（"direct" = P2P 直连；"relay:<region>" = DERP 中继）。
+/// 这里在 viewer 窗口注入初始化脚本：hook fetch 把 networkPath 记下来，并把窗口标题
+/// 同步成「邦信远程 — 对方桌面（P2P 直连 / 中继 t8-cn）[WxH]」，主窗用 assist_viewer_net 读取；
+/// 同时把鼠标坐标补偿成屏幕坐标（见下方 x8Shift，配合 assist_viewer_sync_origin）。
+/// 只改标题、不触碰页面逻辑与 TailRemote 本体（AGPL clean-room，不改其源码）。
+const ASSIST_VIEWER_NET_JS: &str = r#"(function(){
+  try {
+    if (window.__x8NetHooked) return;
+    window.__x8NetHooked = true;
+    window.__x8NetPath = '';
+    window.__x8VidSize = '';
+    window.__x8Disp = null;   // 主机真实显示分辨率 [w,h]，来自 /api/status
+    window.__x8Org = null;    // 本机 viewer 客户区原点（物理像素），由 Rust 推送
+    window.__x8Cal = null;    // 纵向/横向微调（物理像素），按远端主机持久化
+    window.__x8BootAt = Date.now();
+    window.__x8SeenLive = false;  // stats 曾 200 = 会话真建过；此前的 404 只是还没连上
+    function x8Close() {
+      try { var i = window.__TAURI_INTERNALS__; if (i && typeof i.invoke === 'function') i.invoke('assist_viewer_close'); } catch (e) {}
+      try { var t = window.__TAURI__; if (t && t.core && typeof t.core.invoke === 'function') t.core.invoke('assist_viewer_close'); } catch (e) {}
+      try { window.close(); } catch (e) {}
+    }
+    function x8CalLoad() {
+      try {
+        var s = localStorage.getItem('x8_viewer_cal');
+        if (s) { var a = JSON.parse(s); if (a && a.length === 2) window.__x8Cal = [Number(a[0]) || 0, Number(a[1]) || 0]; }
+      } catch (e) {}
+    }
+    function x8CalSave() {
+      try { localStorage.setItem('x8_viewer_cal', JSON.stringify(window.__x8Cal || [0, 0])); } catch (e) {}
+    }
+    x8CalLoad();
+    function x8Apply() {
+      try {
+        var v = document.getElementById('screen');
+        if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+          window.__x8VidSize = v.videoWidth + 'x' + v.videoHeight;
+        }
+        var p = window.__x8NetPath || '';
+        var label = p === 'direct' ? 'P2P 直连'
+          : (p.indexOf('relay:') === 0 ? ('中继' + (p.slice(6) ? ' ' + p.slice(6) : '')) : '');
+        var t = '邦信远程 — 对方桌面' + (label ? '（' + label + '）' : '')
+          + (window.__x8VidSize ? ' [' + window.__x8VidSize + ']' : '');
+        if (document.title !== t) document.title = t;
+      } catch (e) {}
+    }
+    var of = window.fetch;
+    if (of) {
+      window.fetch = function (input, init) {
+        var pr = of.apply(this, arguments);
+        try {
+          var u = typeof input === 'string' ? input : ((input && input.url) || '');
+          if (u.indexOf('/api/status') >= 0) {
+            pr.then(function (r) {
+              try {
+                r.clone().json().then(function (j) {
+                  var ds = j && j.displays;
+                  if (!Array.isArray(ds) || !ds.length) return;
+                  var d = ds.find(function (x) { return x.primary; }) || ds[0];
+                  var w = d.pixelWidth || d.width, h = d.pixelHeight || d.height;
+                  // Windows SendInput 绝对坐标按物理像素归一；macOS CGEvent 按逻辑点
+                  if (j.platform === 'macos') { w = d.width || w; h = d.height || h; }
+                  if (w > 0 && h > 0) window.__x8Disp = [w, h];
+                }).catch(function () {});
+              } catch (e) {}
+            }).catch(function () {});
+          }
+          if (u.indexOf('/api/sessions/') >= 0 && u.indexOf('/stats') >= 0) {
+            pr.then(function (r) {
+              try {
+                // 2026-12-25：只有会话建立过（__x8SeenLive）且过了 12s 宽限后，
+                // 连续 3 次 404 才认定对端结束；开局打洞期的 404 绝不收窗（与 Rust 看门狗同口径）。
+                if (r.ok) window.__x8SeenLive = true;
+                if (window.__x8SeenLive && Date.now() - window.__x8BootAt >= 12000) {
+                  window.__x8Stat404 = (r.status === 404) ? ((window.__x8Stat404 || 0) + 1) : 0;
+                  if (window.__x8Stat404 >= 3) { setTimeout(x8Close, 250); return; }
+                } else {
+                  window.__x8Stat404 = 0;
+                }
+                if (!r.ok) return;
+                r.clone().json().then(function (j) {
+                  if (j && j.networkPath) {
+                    window.__x8NetPath = String(j.networkPath);
+                    x8Apply();
+                  }
+                }).catch(function () {});
+              } catch (e) {}
+            }).catch(function () {});
+          }
+        } catch (e) {}
+        return pr;
+      };
+    }
+    // === 鼠标坐标补偿（2026-12-25 二次修正） ===
+    // TailRemote 把远端光标像素坐标当本机屏幕坐标回写；只有「发送的归一化坐标 =
+    // 本机屏幕物理像素 / 主机真实显示分辨率」时回写才落在光标原处。
+    // 旧版用 videoWidth/videoHeight 作分母，视频被降码/缩放时纵向误差按比例累积
+    //（表现为「鼠标有一定高度差异」）；这里优先用 /api/status 的主机显示分辨率。
+    window.__x8Org = window.__x8Org || null;
+    function x8Frame() {
+      var v = document.getElementById('screen');
+      if (!v) return null;
+      var vw = v.videoWidth | 0, vh = v.videoHeight | 0;
+      if (!vw || !vh) return null;
+      var r = v.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      var s = Math.min(r.width / vw, r.height / vh);
+      var fw = vw * s, fh = vh * s;
+      return { left: r.left + (r.width - fw) / 2, top: r.top + (r.height - fh) / 2,
+               width: fw, height: fh, vw: vw, vh: vh };
+    }
+    function x8Org() {
+      var o = window.__x8Org;
+      if (o && o.length === 2) return o;
+      var dpr = window.devicePixelRatio || 1;
+      var b = (window.outerWidth - window.innerWidth) / 2;
+      return [(window.screenX + b) * dpr, (window.screenY + (window.outerHeight - window.innerHeight) - b) * dpr];
+    }
+    function x8Base(f) {
+      var d = window.__x8Disp;
+      return (d && d.length === 2 && d[0] > 0 && d[1] > 0) ? d : [f.vw, f.vh];
+    }
+    var x8Types = { mousemove: 1, mousedown: 1, mouseup: 1, click: 1, dblclick: 1, contextmenu: 1, auxclick: 1, wheel: 1 };
+    function x8Shift(e) {
+      try {
+        if (!e || e.__x8s || !x8Types[e.type]) return;
+        var st = document.getElementById('stage');
+        if (!st || !e.target || !st.contains(e.target)) return;
+        var f = x8Frame();
+        if (!f) return;
+        if (e.clientX < f.left || e.clientX > f.left + f.width || e.clientY < f.top || e.clientY > f.top + f.height) return;
+        var dpr = window.devicePixelRatio || 1;
+        var cal = window.__x8Cal || [0, 0];
+        // 2026-12-25 三次修正（有标题栏后「鼠标上去差个高度」）：
+        // 旧式 = 「客户区屏幕原点(ClientToScreen) + client*dpr」除以主机显示分辨率，
+        // 18:10 改为有框最大化后客户区原点 y≈标题栏高(32px) 被算成远端 y 偏移，落点
+        // 整体下移一个标题栏高度（视频框有黑边/缩放时误差再被放大）。
+        // 12-24 已验证的无框全屏下该式等价于「画面框内相对坐标」（框原点(0,0)、1:1），
+        // 故改为直接透传框内相对坐标：鼠标视觉位置即远端落点，与标题栏/黑边/缩放无关；
+        // cal 仍按物理像素微调（折成 client 像素）。f 仅用于边界判定。
+        var cx = e.clientX + cal[0] / dpr;
+        var cy = e.clientY + cal[1] / dpr;
+        var init = {
+          bubbles: true, cancelable: true, view: window, detail: e.detail,
+          screenX: e.screenX, screenY: e.screenY, clientX: cx, clientY: cy,
+          ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey,
+          button: e.button, buttons: e.buttons, relatedTarget: e.relatedTarget
+        };
+        var ne;
+        if (e.type === 'wheel') {
+          init.deltaX = e.deltaX; init.deltaY = e.deltaY; init.deltaMode = e.deltaMode;
+          ne = new WheelEvent('wheel', init);
+        } else {
+          ne = new MouseEvent(e.type, init);
+        }
+        ne.__x8s = true;
+        e.stopImmediatePropagation();
+        (e.target || document).dispatchEvent(ne);
+      } catch (err) {}
+    }
+    ['mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'auxclick', 'wheel'].forEach(function (tp) {
+      window.addEventListener(tp, x8Shift, true);
+    });
+    // 顶部右侧悬浮条（高度微调 + 结束远程按钮，鼠标移上变亮；有标题栏时同样提供一键收尾）。
+    function x8Bar() {
+      try {
+        if (document.getElementById('x8vbar')) return;
+        var b = document.createElement('div');
+        b.id = 'x8vbar';
+        b.style.cssText = 'position:fixed;top:0;right:0;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:4px 10px;background:rgba(20,22,28,.55);color:#fff;font:12px/1.5 "Microsoft YaHei",sans-serif;border-bottom-left-radius:8px;user-select:none;opacity:.45;transition:opacity .15s';
+        b.onmouseenter = function () { b.style.opacity = '1'; };
+        b.onmouseleave = function () { b.style.opacity = '.45'; };
+        var t = document.createElement('span');
+        t.textContent = '邦信远程 — 对方桌面';
+        var btnCss = 'cursor:pointer;padding:1px 7px;border-radius:4px;background:rgba(255,255,255,.16)';
+        var calTxt = document.createElement('span');
+        function x8CalText() {
+          var c = window.__x8Cal || [0, 0];
+          calTxt.textContent = '高度微调 ' + (c[1] > 0 ? '+' : '') + c[1];
+        }
+        function mk(txt, fn) {
+          var el = document.createElement('span');
+          el.textContent = txt; el.style.cssText = btnCss;
+          el.onclick = function (ev) { ev.stopPropagation(); fn(); };
+          return el;
+        }
+        var up = mk('↑', function () {
+          window.__x8Cal = [(window.__x8Cal || [0, 0])[0], ((window.__x8Cal || [0, 0])[1] || 0) - 4];
+          x8CalSave(); x8CalText();
+        });
+        var down = mk('↓', function () {
+          window.__x8Cal = [(window.__x8Cal || [0, 0])[0], ((window.__x8Cal || [0, 0])[1] || 0) + 4];
+          x8CalSave(); x8CalText();
+        });
+        var reset = mk('↺', function () { window.__x8Cal = [0, 0]; x8CalSave(); x8CalText(); });
+        var x = mk('✕ 结束远程', x8Close);
+        x8CalText();
+        b.appendChild(t); b.appendChild(up); b.appendChild(calTxt); b.appendChild(down); b.appendChild(reset); b.appendChild(x);
+        (document.body || document.documentElement).appendChild(b);
+      } catch (e) {}
+    }
+    x8Apply();
+    setInterval(x8Bar, 1000);
+    setInterval(x8Apply, 800);
+  } catch (e) {}
+})();"#;
+
+/// 主窗轮询：从 viewer 窗口标题读取当前远程链路。
+/// 返回 "direct"（P2P 直连）/"relay" 或 "relay:<region>"（中继），未知/窗口不存在返回空串。
+#[tauri::command]
+fn assist_viewer_net(app: tauri::AppHandle) -> String {
+    let Some(w) = app.get_webview_window("assist-viewer") else {
+        return String::new();
+    };
+    let t = w.title().unwrap_or_default();
+    if t.contains("P2P") {
+        return "direct".to_string();
+    }
+    if let Some(i) = t.find("中继") {
+        let rest = t[i + "中继".len()..].trim_start();
+        let rest = rest.strip_prefix('）').unwrap_or(rest);
+        let end = rest.find('）').unwrap_or(rest.len());
+        let region = rest[..end].trim();
+        if region.is_empty() {
+            return "relay".to_string();
+        }
+        return format!("relay:{}", region);
+    }
+    String::new()
+}
+
+/// 2026-12-24 检测驱动提示：上报本机 RDP 状态供远程协助闭环判断。
+/// in_rdp = 本机正被远程桌面连入（qwinsta rdp-tcp#N）；rdp_client = 本机正用远程桌面连别人（mstsc.exe）。
+/// 控制端拿本机 in_rdp + 被控端上报的 rdp_client/in_rdp 判定「回连闭环 / 双方都在远程桌面」。
+#[derive(serde::Serialize)]
+struct AssistRdpState {
+    in_rdp: bool,
+    rdp_client: bool,
+}
+
+#[tauri::command]
+fn assist_rdp_state() -> AssistRdpState {
+    AssistRdpState {
+        in_rdp: win_has_rdp_session(),
+        rdp_client: win_has_rdp_client(),
+    }
+}
 
 /// 2026-10-16 老8 定「不用时就都 kill」：空闲回收。
 /// 本机 X8Assist 已按需启动、但**当前没有任何远程会话连接**时，全部结束（省资源、不留残进程）。
@@ -2553,18 +3473,21 @@ const RETENTION_MIN_DAYS: u32 = 1;
 const RETENTION_MAX_DAYS: u32 = 365;
 
 /// 用户级配置目录：升级/换版都不受影响（Windows %LOCALAPPDATA%\BangXin）。
+/// 预发（--env stage）用独立的 `BangXin-stage`，避免与生产串下载目录/pet 数据/日志。
 fn bangxin_user_dir() -> std::path::PathBuf {
+    let name = if server_config::is_stage() { "BangXin-stage" } else { "BangXin" };
     if cfg!(windows) {
-        std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("BangXin")
+        std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join(name)
     } else if cfg!(target_os = "macos") {
         std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Application Support/BangXin")
+            .join("Library/Application Support")
+            .join(name)
     } else {
         let base = std::env::var("XDG_CONFIG_HOME")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{}/.config", std::env::var("HOME").unwrap_or_default()));
-        std::path::PathBuf::from(base).join("BangXin")
+        std::path::PathBuf::from(base).join(name)
     }
 }
 
@@ -3146,6 +4069,10 @@ mod autostart_sys {
 }
 
 fn autostart_apply(on: bool) -> Result<(), String> {
+    // 预发客户端不写系统开机自启动（避免与生产客户端的自启项互相覆盖）
+    if crate::server_config::is_stage() {
+        return Err("预发环境（stage）不设置开机自启动".to_string());
+    }
     if on {
         let exe = autostart_target_exe().ok_or_else(|| "取不到程序路径".to_string())?;
         autostart_sys::write(&exe)
@@ -4011,6 +4938,367 @@ async fn ext_open_window(app: tauri::AppHandle, app_id: String, url: String, w: 
     }
 }
 
+/// 链接页内预览独立窗口（2026-12-18）：目标站点常带 X-Frame-Options/CSP 禁止 iframe 嵌入
+/// （浏览器显示「拒绝连接」），桌面端改用原生 WebView 窗口直接加载。
+/// 与 ext_open_window 差异：建窗失败直接返回 Err（不回落到系统浏览器），由前端降级页内 iframe。
+#[tauri::command]
+async fn link_preview_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("无效地址".into());
+    }
+    let parsed = url.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
+    if let Some(win) = app.get_webview_window("link-preview") {
+        let _ = win.navigate(parsed);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    // 🔴 2026-12-25 真机 0x8007139F（x8_open→native 走本命令）：WebView2 规定同一
+    // user data folder 里 Environment options 有任何差异，第二次建 controller 即报
+    // 「组或资源的状态不是执行请求操作的正确状态」。与 meeting_window_open 同款解法：
+    // 独立 data_directory（不共用 meeting-webview，避免会议窗开着时再冲突）+ 同款
+    // additional_browser_args。仅改前端热更无效，需随下一版客户端壳一起发布。
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, "link-preview", tauri::WebviewUrl::External(parsed))
+        .title("链接预览 — 关闭此窗口返回邦信")
+        .inner_size(1100.0, 760.0)
+        .min_inner_size(480.0, 360.0)
+        .center();
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder
+            .additional_browser_args(X8_WEBVIEW_ARGS)
+            .data_directory(bangxin_user_dir().join("link-preview-webview"));
+    }
+    builder
+        .build()
+        .map(|_| ())
+        .map_err(|e| format!("新建窗口失败: {e}"))
+}
+
+/// 邦信 × X8 统一入口（冻结契约 v2 阶段 4）：探活与打开。
+/// 3~5s 内区分「不在同一网内」与「实例离线/服务异常」，不暴露任何内网细节到 URL/日志。
+#[tauri::command]
+async fn x8_probe(base_url: String) -> Result<serde_json::Value, String> {
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Err("无效的 X8 地址".into());
+    }
+    let code = tokio::task::spawn_blocking(move || -> Result<u16, String> {
+        let cli = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(4))
+            .build()
+            .map_err(|e| format!("客户端初始化失败: {e}"))?;
+        let r = cli
+            .get(&base)
+            .send()
+            .map_err(|e| format!("连不上，不在同一网内，请确认已接入 X8 所在网络或 VPN（{e}）"))?;
+        Ok(r.status().as_u16())
+    })
+    .await
+    .map_err(|e| format!("探活任务失败: {e}"))?;
+    match code {
+        Ok(c) if c < 500 => Ok(serde_json::json!({"ok": true, "online": true, "status": c})),
+        Ok(c) => Err(format!("实例在线但服务异常（HTTP {c}）")),
+        Err(e) => Err(e),
+    }
+}
+
+/// X8 页面右上角「退出」在浏览器里是清会话显示登录页；在邦信原生全屏窗里改为直接关窗，
+/// 不走「重新登录」。包装全局 logout() 触发伪导航 /__x8_close__，由 on_navigation 拦截并关窗；
+/// 零改动 X8 服务端代码，浏览器访问 X8 的退出行为不受影响。
+const X8_LOGOUT_TO_CLOSE_JS: &str = r#"
+(function(){
+  function hook(){
+    if (typeof window.logout !== 'function' || window.logout.__x8BangxinHooked) return false;
+    var orig = window.logout;
+    function wrapped(){
+      try { return orig.apply(this, arguments); }
+      finally { try { location.href = '/__x8_close__'; } catch(e) {} }
+    }
+    wrapped.__x8BangxinHooked = true;
+    try { window.logout = wrapped; } catch(e) { return false; }
+    return true;
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function(){ setTimeout(hook, 60); });
+  else setTimeout(hook, 60);
+  var timer = setInterval(function(){ if (hook()) clearInterval(timer); }, 300);
+  setTimeout(function(){ clearInterval(timer); }, 60000);
+})();
+"#;
+
+/// 功能级窗口 key → 稳定 16 位十六进制后缀（避免非法字符与路径穿越）。
+/// WebView2 同一 user data folder 不能共存多个 controller（0x8007139F），
+/// 因此每个功能窗口配独立 data_directory；同 key 窗口只聚焦、不重签短链。
+fn x8_window_key(key: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn x8_win_title(title: Option<String>) -> String {
+    let t: String = title.unwrap_or_default()
+        .chars().take(32).filter(|c| !matches!(c, '\r' | '\n' | '\t')).collect();
+    if t.is_empty() { "X8 ERP".to_string() } else { format!("X8 · {t} — 关闭返回邦信") }
+}
+
+/// 把已打开的 X8 窗可靠调到最前：Tauri set_focus 在 Windows 前台锁下未必生效，
+/// 补 Win32 ShowWindow(SW_RESTORE) + TOPMOST/NOTOPMOST 瞬时切换 + SetForegroundWindow。
+/// 只改窗口 Z 序/激活态，绝不导航、不刷新、不重签短链（保证已登录会话不变）。
+/// maximize=true 仅用于旧版 x8-erp 总入口；功能窗口保留用户自己的尺寸/最大化状态。
+fn x8_bring_to_front(win: &tauri::WebviewWindow, maximize: bool) {
+    let _ = win.unminimize();
+    if maximize {
+        let _ = win.maximize();
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow,
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+        };
+        let h = hwnd.0 as *mut core::ffi::c_void;
+        unsafe {
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            }
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            BringWindowToTop(h);
+            SetForegroundWindow(h);
+        }
+    }
+}
+
+/// 2026-12-26 老8定：X8 按功能分窗，每个功能只能有一个窗口，不同功能可有不同窗口。
+/// win_key 为空时回退旧版 x8-erp 单例最大化窗（兼容旧前端/旧调用）。
+/// 同 key 已开窗口只聚焦、绝不导航；不同 key 各自独立 WebView2 data_directory 与短链会话。
+async fn x8_native_window(
+    app: &tauri::AppHandle,
+    full: String,
+    win_key: Option<String>,
+    title: Option<String>,
+) -> Result<(), String> {
+    let key = win_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (label, data_name, is_fn_win) = match key {
+        Some(k) => {
+            let h = x8_window_key(k);
+            (format!("x8-fn-{h}"), format!("x8-webview-{h}"), true)
+        }
+        None => ("x8-erp".to_string(), "x8-webview".to_string(), false),
+    };
+    if let Some(win) = app.get_webview_window(&label) {
+        if !is_fn_win {
+            let cur = win.url().map(|u| u.as_str().to_string()).unwrap_or_default();
+            if cur != full {
+                let parsed = full.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
+                let _ = win.navigate(parsed);
+            }
+            // 兼容旧版留下的全屏态：先退出全屏再最大化，保证标题栏/任务栏可见
+            let _ = win.set_fullscreen(false);
+            let _ = win.set_decorations(true);
+        }
+        x8_bring_to_front(&win, !is_fn_win);
+        return Ok(());
+    }
+    let parsed = full.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
+    let closer = app.clone();
+    let closer_label = label.clone();
+    let mut builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(parsed))
+        .title(x8_win_title(title))
+        .decorations(true)
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(480.0, 360.0)
+        .initialization_script(X8_LOGOUT_TO_CLOSE_JS)
+        .on_navigation(move |url| {
+            if url.path() == "/__x8_close__" {
+                if let Some(w) = closer.get_webview_window(&closer_label) {
+                    let _ = w.close();
+                }
+                return false;
+            }
+            true
+        });
+    let _ = &data_name;
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder
+            .additional_browser_args(X8_WEBVIEW_ARGS)
+            .data_directory(bangxin_user_dir().join(data_name));
+    }
+    let w = builder
+        .build()
+        .map_err(|e| format!("新建 X8 窗口失败: {e}"))?;
+    if !is_fn_win {
+        // 最大化 = 全屏占满工作区且保留标题栏/边框（不是无框全屏 set_fullscreen）
+        let _ = w.maximize();
+    }
+    Ok(())
+}
+
+/// carrier=native 按 win_key 打开功能级独立窗（同 key 只聚焦，不重签短链）；
+/// carrier=browser 走系统浏览器。win_key 为空回退旧版 x8-erp 单例。
+/// 短链由 X8 服务端签发，仅传相对路径，绝不接收 extukey/token。
+#[tauri::command]
+async fn x8_open(
+    app: tauri::AppHandle,
+    base_url: String,
+    path: String,
+    carrier: Option<String>,
+    focus_only: Option<bool>,
+    win_key: Option<String>,
+    title: Option<String>,
+) -> Result<(), String> {
+    let fn_label = win_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        .map(|k| format!("x8-fn-{}", x8_window_key(k)));
+    if focus_only.unwrap_or(false) {
+        return match fn_label.as_deref().unwrap_or("x8-erp") {
+            "x8-erp" => match app.get_webview_window("x8-erp") {
+                Some(win) => {
+                    let _ = win.set_fullscreen(false);
+                    let _ = win.set_decorations(true);
+                    x8_bring_to_front(&win, true);
+                    Ok(())
+                }
+                None => Err("X8 窗口未打开".into()),
+            },
+            label => match app.get_webview_window(label) {
+                Some(win) => {
+                    x8_bring_to_front(&win, false);
+                    Ok(())
+                }
+                None => Err("X8 窗口未打开".into()),
+            },
+        };
+    }
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Err("无效的 X8 地址".into());
+    }
+    let p = path.trim();
+    if !p.starts_with('/')
+        || p.starts_with("//")
+        || p.contains("..")
+        || p.contains('\\')
+        || p.contains('\r')
+        || p.contains('\n')
+    {
+        return Err("无效的相对路径".into());
+    }
+    let full = format!("{base}{p}");
+    let c = carrier.unwrap_or_else(|| "native".into());
+    match c.trim() {
+        "browser" => open_in_browser(full).await,
+        "native" => x8_native_window(&app, full, win_key, title).await,
+        _ => Err("无效的打开载体".into()),
+    }
+}
+
+/// 独立会议子窗口（2026-12-25 老8 定 B 方案）：会议只跑在子窗口，主窗口继续聊天。
+/// 与 open_workbench / ext_open_window 同款单例 WebView 窗口，差异：
+///  ① 登录态通过 URL 的 tk 参数交到子窗口，子窗口**绝不走 App.vue 的登录/聊天链路**
+///     （否则 renewSingleSession 会把主窗口顶下线，且多一条聊天 WS 会互踢）；
+///  ② 同会议号重复点击只聚焦不导航，避免断掉正在进行的会议连接；
+///  ③ 建窗失败直接返回 Err，由前端降级回主窗口内联会议。
+/// 四处同步：本定义 / generate_handler! / build.rs 命令名单 / capabilities/remote.json，
+/// 外加 bridge.rs 的本地 HTTP 桥分发。
+#[tauri::command]
+async fn meeting_window_open(app: tauri::AppHandle, mid: String, tk: String) -> Result<String, String> {
+    crate::fe_update::log(&format!("[x8][meeting-win] open mid={mid} tk_len={}", tk.len()));
+    if mid.is_empty() || mid.len() > 32 || !mid.chars().all(|c| c.is_ascii_alphanumeric()) {
+        crate::fe_update::log("[x8][meeting-win] 非法会议号");
+        return Err("非法会议号".into());
+    }
+    // 独立 data_directory → 子窗口与主窗口不是同一个 WebView2 Environment，
+    // localStorage 不共享，因此登录凭据必须由 URL 带过去；append_pair 会自动做百分号编码，
+    // 只需限长，不要限制字符集（避免凭据含特殊字符时丢登录态）。
+    let tk = if tk.len() <= 1024 { tk } else { String::new() };
+    let ver = app.package_info().version.to_string();
+    let base = server_config::app_entry(&ver);
+    let mut u = tauri::Url::parse(&base).map_err(|e| format!("入口地址无效: {e}"))?;
+    {
+        let mut q = u.query_pairs_mut();
+        q.append_pair("meet", &mid);
+        if !tk.is_empty() {
+            q.append_pair("tk", &tk);
+        }
+    }
+    crate::fe_update::log(&format!("[x8][meeting-win] url={} tk_len={}", u, tk.len()));
+    if let Some(w) = app.get_webview_window("meeting") {
+        let same = w.url().ok()
+            .and_then(|x| x.query().map(|q| q.to_string()))
+            .map(|q| q.contains(&format!("meet={mid}")))
+            .unwrap_or(false);
+        if !same {
+            // 换会议：直接导航复用同一 label（tk 一起带过去，独立 data_directory 无共享 localStorage）
+            let _ = w.navigate(u);
+        }
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        crate::fe_update::log("[x8][meeting-win] 复用已有窗口并聚焦");
+        return Ok("ok".into());
+    }
+    // 🔴 2026-11-17 在 fde-float 上已定位的真机根因（2026-12-25 会议窗复现）：
+    // WebView2 规定「同一个 user data folder 里，只要 Environment options 有任何差异，
+    // 第二次建 controller 就报 0x8007139F（组或资源的状态不是执行请求操作的正确状态）」。
+    // 主窗参数来自 tauri.conf.json，代码 builder 就算字符串写得一样也不是同一个 Environment 实例。
+    // 唯一可靠解法：给会议子窗独立 data_directory + 同款 additional_browser_args。
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, "meeting", tauri::WebviewUrl::External(u.clone()))
+        .title("邦信会议 — 关闭窗口退出会议")
+        .inner_size(1180.0, 780.0)
+        .min_inner_size(760.0, 560.0)
+        .center();
+    #[cfg(target_os = "windows")]
+    {
+        let dir = bangxin_user_dir().join("meeting-webview");
+        crate::fe_update::log(&format!("[x8][meeting-win] data_directory={}", dir.display()));
+        builder = builder
+            .additional_browser_args(X8_WEBVIEW_ARGS)
+            .data_directory(dir);
+    }
+    let w = match builder.build() {
+        Ok(w) => w,
+        Err(e1) => {
+            crate::fe_update::log(&format!("[x8][meeting-win] 首次建窗失败: {e1}，300ms 后重试"));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let mut retry = tauri::WebviewWindowBuilder::new(&app, "meeting", tauri::WebviewUrl::External(u))
+                .title("邦信会议 — 关闭窗口退出会议")
+                .inner_size(1180.0, 780.0)
+                .min_inner_size(760.0, 560.0)
+                .center();
+            #[cfg(target_os = "windows")]
+            {
+                retry = retry
+                    .additional_browser_args(X8_WEBVIEW_ARGS)
+                    .data_directory(bangxin_user_dir().join("meeting-webview"));
+            }
+            retry.build().map_err(|e2| format!("新建会议窗口失败: {e1}；重试仍失败: {e2}"))?
+        }
+    };
+    // Windows 本地热更包只挂在 main 上，子窗口补挂一次，保证与主窗口同一版界面
+    #[cfg(target_os = "windows")]
+    local_assets::install_win(&app, &w);
+    crate::fe_update::log("[x8][meeting-win] 新窗口创建成功");
+    Ok("ok".into())
+}
+
+/// 关闭独立会议子窗口（由会议页「离开会议」/「切换浏览器」联动；不存在则静默成功）
+#[tauri::command]
+async fn meeting_window_close(app: tauri::AppHandle) -> Result<String, String> {
+    if let Some(w) = app.get_webview_window("meeting") {
+        w.close().map_err(|e| e.to_string())?;
+    }
+    Ok("ok".into())
+}
+
 /// 关闭某个小程序的独立窗口（不存在则静默成功，供前端删除小程序时联动关窗）
 #[tauri::command]
 async fn ext_close_window(app: tauri::AppHandle, app_id: String) -> Result<(), String> {
@@ -4678,6 +5966,10 @@ static FDE_FLOAT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// 只有用户手工关（点精灵唤起主窗 / 页面 ✕ / 右键收起）才失效。
 /// 老8 2026-11-17 明确：召唤出来的 AI 邦灵 不要自己消失，一直挂着，想关我再关。
 static PET_PIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// AI 邦灵 角标应显示的最近一次「真实未读总数」（notify_unread 每次非仅提醒时写入）。
+/// 2026-12-24：托盘召唤 / 开机自启 / 召唤 reload 过去硬写 0 → 明明有未读，精灵角标却被抹掉；
+/// 与前端 totalUnread 同源，只是让 Rust 侧这些不走前端的路径也能拿到同一个数。
+static PET_UNREAD: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 // ───────── 邦灵浮窗「焦点闸门」全局态（2026-12-04 根治抢光标）─────────
 // 背景：12-03 的 show/set_size 原生化只堵了「主动调 ShowWindow(SW_SHOW)」这一类；
@@ -5949,6 +7241,8 @@ fn fde_float_click(app: tauri::AppHandle) {
 /// 召唤路径不看 enabled、不等消息、也不挂 9.2s 自动收起 —— 要看到就必须看得到。
 fn pet_summon(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering;
+    // 2026-12-24：召唤出来也要带真实未读数，别再硬写 0 把角标抹掉（与邦信红点同数）
+    let n = PET_UNREAD.load(Ordering::SeqCst).max(0);
     // 🔴 2026-12-05 打点：区分「第一次自动显示」与「托盘召唤」两条路径——二次召唤后点击失效，
     // 这里记下召唤时的前台窗口，与后续 capture/gate 行对照即可锁定焦点快照是否被拍成主窗自己。
     #[cfg(target_os = "windows")]
@@ -5973,14 +7267,15 @@ fn pet_summon(app: &tauri::AppHandle) {
         let sz = pet_size();
         if let Some(w) = app.get_webview_window("fde-float") {
             let _ = w.eval(&format!(
-                "location.replace('fde-float.html?n=0&t={}&k=1&sz={}')",
+                "location.replace('fde-float.html?n={}&t={}&k=1&sz={}')",
+                n,
                 url_encode(tip),
                 sz
             ));
             pet_focus_log("pet_summon force reload issued");
         }
     }
-    fde_float_show_ex(app, 0, "我在，点我打开邦信", true, true);
+    fde_float_show_ex(app, n, "我在，点我打开邦信", true, true);
     // 作废上面为「纯提示」排的自动收起计时：召唤出来的精灵要留着，
     // 直到点它 / 主窗回前台 / 未读清零（与未读常驻同一套收起条件）。
     FDE_FLOAT_GEN.fetch_add(1, Ordering::SeqCst);
@@ -6006,7 +7301,9 @@ fn pet_autoshow(app: &tauri::AppHandle) {
     // 中间那几十毫秒里任何一次 close（前端收起升级提示、未读清零）都可能把刚建好的窗收掉。
     // 真机 13:35 那轮就是这么丢的：日志里建成 visible=true，几秒后 WS_VISIBLE 没了。
     PET_PIN.store(true, Ordering::SeqCst);
-    fde_float_show_ex(app, 0, "AI 邦灵 · 点我打开邦信", true, false);
+    // 2026-12-24：开机自启也按最近一次真实未读渲染角标（登录前为 0；之后由 notify_unread 同步）
+    let n = PET_UNREAD.load(Ordering::SeqCst).max(0);
+    fde_float_show_ex(app, n, "AI 邦灵 · 点我打开邦信", true, false);
     FDE_FLOAT_GEN.fetch_add(1, Ordering::SeqCst);
     si_log("[pet] autoshow on boot");
     // 诊断：2s 后回看窗口是否真在屏上（曾出现「建窗 visible=true、几秒后变 hidden」）
@@ -6023,18 +7320,517 @@ fn pet_autoshow(app: &tauri::AppHandle) {
     });
 }
 
+// ═══════════════════ 新消息通知卡片（自绘，2026-12-24） ═══════════════════
+//
+// 背景：Windows 托盘气泡（win_tray_balloon → Shell_NotifyIcon NIF_INFO）由系统渲染，
+// 只有「BangXin + 蓝色 i 图标 + 一段文本」，样式无法控制、也不能展示图片（老8 截图反馈「太丑」）。
+// 改为自绘通知卡片浮窗（notif-card，本地页 dist/notif-card.html）：
+//   · 与 fde-float 同架构：无边框 + 透明 + 置顶 + 不进任务栏 + 不抢焦点（独立 data_directory）
+//   · 内容：邦牌 + 条数 + 时间 + 头像首字（按名字配色）+ 会话名 + 发送人/正文（两行省略）
+//           + 有图片时底部横幅大图（108 高）
+//   · 交互：点卡片唤起主窗 / 右上角 ✕ 关闭 / hover 暂停倒计时 / 8s 自动收起（最长 60s）
+//   · 建窗失败回退系统托盘气泡（保底不漏提醒）
+//   · 窗口用后即 close()（同 fde-float：规避透明窗 hide 后白块僵尸）
+//
+// 窗口尺寸（逻辑像素），必须与 web/public/notif-card.html 对齐：
+//   无图 388×124 · 有图 388×242（底部横幅图 108 高 + 间距 10）
+const NOTIF_CARD_W: f64 = 388.0;
+const NOTIF_CARD_H: f64 = 124.0;
+const NOTIF_CARD_H_IMG: f64 = 242.0;
+/// 展示时长（与页面进度条 8s 对齐）
+const NOTIF_CARD_SHOW_MS: u64 = 8000;
+/// 最长寿命（hover 暂停也不能无限挂着）
+const NOTIF_CARD_MAX_MS: u64 = 60_000;
+/// 世代号：新消息接替 / 手动关闭时 +1，旧计时线程自行退出
+static NOTIF_CARD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// hover 暂停标记（页面 mouseenter/mouseleave → notif_card_hold）
+static NOTIF_CARD_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static NOTIF_ORIG_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static NOTIF_SUBCLASS_HW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+static NOTIF_SUBCLASS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 用户点击卡片时放行本次焦点序列（不放行 WebView2 的 click 会断在焦点层，同 fde-float 结论）
+#[cfg(target_os = "windows")]
+static NOTIF_ALLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static NOTIF_RESTORING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static NOTIF_USER_FG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+static NOTIF_USER_FOCUS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn notif_card_h(has_img: bool) -> f64 {
+    if has_img {
+        NOTIF_CARD_H_IMG
+    } else {
+        NOTIF_CARD_H
+    }
+}
+
+/// 通知卡片落点：主窗所在屏的工作区右下角（距右 12 / 距底 10）；
+/// 若与 AI 邦灵 精灵（fde-float，常驻右下角）重叠 → 整张上移到精灵上方 8px。
+fn notif_card_pos(app: &tauri::AppHandle, has_img: bool) -> (f64, f64) {
+    let fh = notif_card_h(has_img);
+    let mon = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .or_else(|| {
+            app.available_monitors().ok().and_then(|v| {
+                v.into_iter()
+                    .max_by_key(|m| m.size().width as u64 * m.size().height as u64)
+            })
+        });
+    let mut sf = 1.0_f64;
+    let mut mpx = 0_i32;
+    let mut mpy = 0_i32;
+    let mut mw = 1920_u32;
+    let mut mh = 1080_u32;
+    if let Some(m) = mon {
+        sf = m.scale_factor();
+        let p = m.position();
+        let s = m.size();
+        mpx = p.x;
+        mpy = p.y;
+        mw = s.width;
+        mh = s.height;
+    }
+    let sf = if sf > 0.1 { sf } else { 1.0 };
+    #[cfg(target_os = "windows")]
+    {
+        let cx = mpx + mw as i32 / 2;
+        let cy = mpy + mh as i32 / 2;
+        if let Some((l, t, r, b)) = work_area_at(cx, cy) {
+            let (l, t, r, b) = (l as f64 / sf, t as f64 / sf, r as f64 / sf, b as f64 / sf);
+            let mut x = r - NOTIF_CARD_W - 12.0;
+            let mut y = b - fh - 10.0;
+            if let Some(pw) = app.get_webview_window("fde-float") {
+                if pw.is_visible().unwrap_or(false) {
+                    if let (Ok(pp), Ok(ps)) = (pw.outer_position(), pw.outer_size()) {
+                        let (pl, pt) = (pp.x as f64 / sf, pp.y as f64 / sf);
+                        let (pr, pb) = (pl + ps.width as f64 / sf, pt + ps.height as f64 / sf);
+                        if x < pr && x + NOTIF_CARD_W > pl && y < pb && y + fh > pt {
+                            y = pt - fh - 8.0;
+                        }
+                    }
+                }
+            }
+            if y < t + 4.0 {
+                y = t + 4.0;
+            }
+            if x < l + 4.0 {
+                x = l + 4.0;
+            }
+            return (x, y);
+        }
+    }
+    let _ = (mpx, mpy, mw, mh, sf);
+    let x = (mpx as f64 + mw as f64) / sf - NOTIF_CARD_W - 12.0;
+    let y = (mpy as f64 + mh as f64) / sf - fh - 10.0 - 56.0;
+    (x, y)
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn notif_card_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, MA_NOACTIVATE, WA_ACTIVE, WM_ACTIVATE, WM_MOUSEACTIVATE,
+        WM_NCDESTROY, WM_SETFOCUS, WNDPROC,
+    };
+    if msg == WM_MOUSEACTIVATE {
+        // 用户点击：放行本次焦点序列（0.9s 后自动恢复拦截），窗口本身不激活
+        NOTIF_ALLOW.store(true, Ordering::SeqCst);
+        let h = hwnd as usize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            if NOTIF_SUBCLASS_HW.load(Ordering::SeqCst) == h {
+                NOTIF_ALLOW.store(false, Ordering::SeqCst);
+            }
+        });
+        return MA_NOACTIVATE as isize;
+    }
+    if msg == WM_NCDESTROY {
+        let orig = NOTIF_ORIG_WNDPROC.load(Ordering::SeqCst);
+        if orig != 0 {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                orig,
+            );
+        }
+        NOTIF_ORIG_WNDPROC.store(0, Ordering::SeqCst);
+        NOTIF_SUBCLASS_HW.store(0, Ordering::SeqCst);
+        return CallWindowProcW(
+            std::mem::transmute::<isize, WNDPROC>(orig),
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        );
+    }
+    if msg == WM_SETFOCUS || (msg == WM_ACTIVATE && (wparam & 0xffff) as u32 == WA_ACTIVE) {
+        let visible = w32_visible(hwnd);
+        let allow = NOTIF_ALLOW.load(Ordering::SeqCst);
+        let restoring = NOTIF_RESTORING.load(Ordering::SeqCst);
+        let started = NOTIF_SUBCLASS_MS.load(Ordering::SeqCst);
+        let in_init = started != 0 && pet_now_ms().saturating_sub(started) < 1500;
+        let would = visible && !allow && !restoring && (msg != WM_SETFOCUS || in_init);
+        if would && !NOTIF_RESTORING.swap(true, Ordering::SeqCst) {
+            let fg = NOTIF_USER_FG.load(Ordering::SeqCst);
+            let focus = NOTIF_USER_FOCUS.load(Ordering::SeqCst);
+            if fg != 0 {
+                w32_restore_focus(fg, focus);
+            }
+            NOTIF_RESTORING.store(false, Ordering::SeqCst);
+        }
+    }
+    let orig = NOTIF_ORIG_WNDPROC.load(Ordering::SeqCst);
+    if orig == 0 {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    } else {
+        CallWindowProcW(
+            std::mem::transmute::<isize, WNDPROC>(orig),
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn notif_card_install_subclass(w: &tauri::WebviewWindow) {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_WNDPROC};
+    let Ok(h) = w.hwnd() else { return };
+    let h = h.0;
+    if NOTIF_SUBCLASS_HW.load(Ordering::SeqCst) == h as usize
+        && NOTIF_ORIG_WNDPROC.load(Ordering::SeqCst) != 0
+    {
+        return;
+    }
+    unsafe {
+        let orig = SetWindowLongPtrW(
+            h,
+            GWLP_WNDPROC,
+            notif_card_wndproc as *const () as usize as isize,
+        );
+        if orig != 0 {
+            NOTIF_ORIG_WNDPROC.store(orig, Ordering::SeqCst);
+            NOTIF_SUBCLASS_HW.store(h as usize, Ordering::SeqCst);
+            NOTIF_SUBCLASS_MS.store(pet_now_ms(), Ordering::SeqCst);
+            nav_write(&format!("[notif] 焦点闸门已挂 hwnd={:#x}", h as usize));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn notif_card_capture_focus(me: *mut std::ffi::c_void) {
+    use std::sync::atomic::Ordering;
+    let fg = w32_fg();
+    if fg.is_null() || fg == me {
+        return;
+    }
+    let focus = w32_fg_thread_focus(fg);
+    NOTIF_USER_FG.store(fg as usize, Ordering::SeqCst);
+    if !focus.is_null() {
+        NOTIF_USER_FOCUS.store(focus as usize, Ordering::SeqCst);
+    }
+}
+
+/// 显示通知卡片（只显示、不抢焦点），口径同 fde_float_show_vis
+fn notif_card_show_vis(w: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let h = match w.hwnd() {
+            Ok(h) => h,
+            Err(_) => {
+                let _ = w.show();
+                return;
+            }
+        };
+        fde_float_noactivate(w);
+        notif_card_install_subclass(w);
+        if w32_visible(h.0) {
+            return;
+        }
+        let fg = w32_fg();
+        let focus = w32_fg_thread_focus(fg);
+        w32_show_noactivate(h.0);
+        w32_guard_focus(h.0 as usize, fg as usize, focus as usize);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = w.show();
+    }
+}
+
+/// 高度对齐（有图 242 / 无图 124）：只在尺寸不一致时改，改走原生通道（同 fde-float）
+fn notif_card_resize(w: &tauri::WebviewWindow, has_img: bool, x: f64, y: f64) {
+    let fh = notif_card_h(has_img);
+    let need = w
+        .inner_size()
+        .map(|s| {
+            let sc = w.scale_factor().unwrap_or(1.0);
+            let sc = if sc > 0.1 { sc } else { 1.0 };
+            (s.width as f64 / sc - NOTIF_CARD_W).abs() > 1.0
+                || (s.height as f64 / sc - fh).abs() > 1.0
+        })
+        .unwrap_or(false);
+    if need {
+        pet_set_logical_size(w, NOTIF_CARD_W, fh);
+        w32_set_pos_noactivate(w, x, y);
+    }
+}
+
+/// 建通知卡片窗（独立 data_directory，规避 WebView2 同目录 Environment 参数冲突，同 fde-float）
+fn notif_build_window(
+    app: &tauri::AppHandle,
+    x: f64,
+    y: f64,
+    has_img: bool,
+    json: &str,
+) -> Option<tauri::WebviewWindow> {
+    let fh = notif_card_h(has_img);
+    let json_load = json.to_string();
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "notif-card",
+        tauri::WebviewUrl::App("notif-card.html".into()),
+    )
+    .title("邦信新消息")
+    .additional_browser_args(X8_WEBVIEW_ARGS)
+    .data_directory(bangxin_user_dir().join("notif-webview"))
+    .inner_size(NOTIF_CARD_W, fh)
+    .position(x, y)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .resizable(false)
+    .shadow(false)
+    .visible(true)
+    .on_page_load(move |w, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            let js = format!("window.__notifUpdate && window.__notifUpdate({json_load})");
+            let _ = w.eval(&js);
+        }
+    });
+
+    #[cfg(target_os = "windows")]
+    let (fg0, foc0) = {
+        let f = w32_fg();
+        (f, w32_fg_thread_focus(f))
+    };
+    let r = builder.build();
+    #[cfg(target_os = "windows")]
+    if !fg0.is_null() {
+        if let Ok(w) = &r {
+            if let Ok(h) = w.hwnd() {
+                if w32_fg() as usize == h.0 as usize {
+                    w32_restore_focus(fg0 as usize, foc0 as usize);
+                }
+                w32_guard_focus(h.0 as usize, fg0 as usize, foc0 as usize);
+            }
+        }
+    }
+    match r {
+        Ok(w) => {
+            fde_float_noactivate(&w);
+            #[cfg(target_os = "windows")]
+            {
+                notif_card_install_subclass(&w);
+                if !fg0.is_null() {
+                    use std::sync::atomic::Ordering;
+                    NOTIF_USER_FG.store(fg0 as usize, Ordering::SeqCst);
+                    NOTIF_USER_FOCUS.store(foc0 as usize, Ordering::SeqCst);
+                }
+            }
+            nav_write(&format!(
+                "[notif] notif-card 建成 has_img={has_img} pos=({x:.0},{y:.0})"
+            ));
+            Some(w)
+        }
+        Err(e) => {
+            nav_write(&format!("[notif] notif-card 建窗失败: {e}"));
+            None
+        }
+    }
+}
+
+/// 关闭通知卡片（作废计时 + 真正 close()）
+fn notif_card_close_app(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    NOTIF_CARD_GEN.fetch_add(1, Ordering::SeqCst);
+    NOTIF_CARD_HOLD.store(false, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("notif-card") {
+        let _ = w.close();
+    }
+}
+
+/// 弹通知卡片（由 notify_unread / away_notice 在「人不在看」时调用）。
+/// title=会话名 / sender=发送人 / body=正文 / img=第一张图片绝对 URL（可空）/ count=未读数。
+fn notif_card_show(
+    app: &tauri::AppHandle,
+    title: &str,
+    sender: &str,
+    body: &str,
+    img: &str,
+    count: i64,
+) {
+    use std::sync::atomic::Ordering;
+    let img = img.trim();
+    let has_img = !img.is_empty();
+    let json = serde_json::json!({
+        "title": title,
+        "sender": sender,
+        "body": body,
+        "img": img,
+        "count": count.max(0),
+    })
+    .to_string();
+    let gen = NOTIF_CARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    NOTIF_CARD_HOLD.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    NOTIF_ALLOW.store(false, Ordering::SeqCst);
+
+    // 建窗失败回退系统托盘气泡（保底不漏提醒）的文案
+    let fb_title = if title.trim().is_empty() {
+        "邦信新消息".to_string()
+    } else {
+        title.to_string()
+    };
+    let fb_body = {
+        let b = body.trim();
+        let s = sender.trim();
+        if b.is_empty() {
+            "收到一条新消息".to_string()
+        } else if s.is_empty() {
+            b.to_string()
+        } else {
+            format!("{s}：{b}")
+        }
+    };
+
+    let h = app.clone();
+    let j2 = json.clone();
+    let r = app.run_on_main_thread(move || {
+        let (x, y) = notif_card_pos(&h, has_img);
+        if let Some(w) = h.get_webview_window("notif-card") {
+            #[cfg(target_os = "windows")]
+            if let Ok(hw) = w.hwnd() {
+                notif_card_capture_focus(hw.0);
+            }
+            fde_float_noactivate(&w);
+            let _ = w.eval(&format!("window.__notifUpdate && window.__notifUpdate({j2})"));
+            notif_card_resize(&w, has_img, x, y);
+            w32_set_pos_noactivate(&w, x, y);
+            notif_card_show_vis(&w);
+        } else if notif_build_window(&h, x, y, has_img, &j2).is_none() {
+            #[cfg(target_os = "windows")]
+            win_tray_balloon(&fb_title, &fb_body);
+            #[cfg(not(target_os = "windows"))]
+            let _ = (&fb_title, &fb_body);
+        }
+    });
+    if let Err(e) = r {
+        nav_write(&format!("[notif] 投主线程失败: {e}"));
+        return;
+    }
+
+    // 自动收起：8s（非 hover 累计），最长 60s；到期先让页面播退场动画，再 close
+    let app_timer = app.clone();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut acc: u64 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if NOTIF_CARD_GEN.load(Ordering::SeqCst) != gen {
+                return; // 被新消息接替 / 已被关闭
+            }
+            if !NOTIF_CARD_HOLD.load(Ordering::SeqCst) {
+                acc += 200;
+            }
+            if acc >= NOTIF_CARD_SHOW_MS || start.elapsed().as_millis() as u64 >= NOTIF_CARD_MAX_MS {
+                break;
+            }
+        }
+        let h2 = app_timer.clone();
+        let _ = app_timer.run_on_main_thread(move || {
+            if let Some(w) = h2.get_webview_window("notif-card") {
+                let _ = w.eval("window.__notifOut && window.__notifOut()");
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(230));
+        if NOTIF_CARD_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        notif_card_close_app(&app_timer);
+    });
+}
+
+/// 通知卡片：点 ✕（页面先播退场动画再调）
+#[tauri::command]
+fn notif_card_close(app: tauri::AppHandle) {
+    notif_card_close_app(&app);
+}
+
+/// 通知卡片：点整张卡片 → 收卡片 + 唤起主窗
+#[tauri::command]
+fn notif_card_click(app: tauri::AppHandle) {
+    notif_card_close_app(&app);
+    show_main(&app);
+}
+
+/// 通知卡片：hover 暂停 / 恢复倒计时（页面 mouseenter / mouseleave）
+#[tauri::command]
+fn notif_card_hold(hold: bool) {
+    NOTIF_CARD_HOLD.store(hold, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 通知卡片：图片加载失败（图已过期/被删）→ 窗口收回无图高度，避免卡片下方留白
+#[tauri::command]
+fn notif_card_fit(app: tauri::AppHandle, img: Option<bool>) {
+    let has_img = img.unwrap_or(false);
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = h.get_webview_window("notif-card") {
+            let (x, y) = notif_card_pos(&h, has_img);
+            notif_card_resize(&w, has_img, x, y);
+        }
+    });
+}
+
 // ── AI 邦灵 精灵的前端接口（2026-11-16，四处同步：本体 / generate_handler! /
 //    build.rs 名单 / capabilities/remote.json）──────────────────────────────
 
-/// 手动收起精灵（不改变未读）：用户右键「收起」或点 ✕ 时调用。
+/// 手动关闭精灵（点 ✕ 或右键「关闭」）。
+/// 🔴 2026-12-24 老8：「一切动作要受控，智能的，一定是我选择智能才智能」。
+/// 关闭 = 关掉自动提醒（pet.json enabled=false 落盘），之后新消息不再自动弹邦灵；
+/// 只有用户主动点左下角邦灵开关，或托盘「召唤 AI 邦灵」才会再次出现。
+/// 不再只是临时隐藏——旧行为关掉后下一条消息又冒出来，等于关不掉。
 #[tauri::command]
 fn pet_close(app: tauri::AppHandle) {
     use std::sync::atomic::Ordering;
     // 🔴 2026-12-05 打点：验证 ✕ / 右键收起的 IPC 是否真的到达（第二次召唤后点不动时的分工判定）
     #[cfg(target_os = "windows")]
     pet_focus_log("pet_close IPC arrived");
-    // 手工关 = 解除钉住，再真正收起
+    // 手工关 = 解除钉住 + 关闭自动弹出（落盘），再真正收起
     PET_PIN.store(false, Ordering::SeqCst);
+    let mut v = pet_cfg_load();
+    v["enabled"] = serde_json::json!(false);
+    pet_cfg_save(&v);
+    // 通知主窗同步左下角邦灵开关（否则前端还显示「开」，两边状态对不上）
+    evq::push(&app, "x8-pet-enabled", serde_json::json!({ "enabled": false, "by": "pet_close" }));
     fde_float_close(&app);
 }
 
@@ -6111,6 +7907,8 @@ fn pet_set_enabled(app: tauri::AppHandle, on: bool) -> bool {
         PET_PIN.store(false, std::sync::atomic::Ordering::SeqCst);
         fde_float_close(&app);
     }
+    // 与右下角邦灵 ✕ 关闭共用同一口径：落盘即广播，主窗开关/浮窗状态始终一致
+    evq::push(&app, "x8-pet-enabled", serde_json::json!({ "enabled": on, "by": "toggle" }));
     on
 }
 
@@ -6644,6 +8442,23 @@ fn log_flash(msg: &str) {
 ///     标题=会话名、正文=发送人：内容，带系统提示音）
 ///   ②主窗置顶抢到最前端 4 秒后自动取消置顶（不永久钉住，不改变用户窗口状态）
 ///   title/body 由前端传入（会话名 / 发送人：内容），缺省时退化为 N 条未读。
+/// 静默同步 AI 邦灵 的未读角标（只改数字）。
+/// 2026-12-24：精灵角标必须与邦信 totalUnread 永远同数（页签 / 左栏 / 会话红点同一个口径）。
+/// 旧实现只有 notify_unread 的「要提醒」分支才会写精灵 → 已读回减走 flash=false 时精灵停在旧数。
+/// 这里只 eval 已存在窗口；不建窗、不重播入场、不响提示音。
+fn fde_float_sync_badge(app: &tauri::AppHandle, count: i64) {
+    let n = count.max(0);
+    let js = format!("window.__fdeCount && window.__fdeCount({n})");
+    let h = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || {
+        if let Some(w) = h.get_webview_window("fde-float") {
+            let _ = w.eval(&js);
+        }
+    }) {
+        nav_write(&format!("[pet] 同步角标投主线程失败: {e}"));
+    }
+}
+
 #[tauri::command]
 fn notify_unread(
     app: tauri::AppHandle,
@@ -6652,12 +8467,19 @@ fn notify_unread(
     title: Option<String>,
     body: Option<String>,
     in_current: Option<bool>,
+    // 2026-12-24 通知卡片：发送人（与正文分开展示，加粗高亮）+ 第一张图片绝对 URL
+    sender: Option<String>,
+    img: Option<String>,
 ) -> Result<(), String> {
     // 2026-11-16：count = -1 表示「只提醒、不改未读数字」。
     // 场景：消息落在用户正开着的会话里，真实未读不涨；旧前端用 count=1 冒充，
     // 会把托盘 tooltip 写成「1 条未读」且一直挂着（假未读）。传 -1 则完全不动 tooltip。
     let alert_only = count < 0;
     let n = count.max(0);
+    if !alert_only {
+        // 2026-12-24：记下真实未读总数 —— 精灵常驻时后续同步角标、托盘召唤都用这个口径
+        PET_UNREAD.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
     let def_icon = Some(tray_icon_image());
     if !alert_only {
         if let Some(tray) = app.tray_by_id("x8im-tray") {
@@ -6678,11 +8500,22 @@ fn notify_unread(
                 // 右下角 AI 邦灵 精灵也一并收起（人已经处理完了，精灵再挂着就是噪音）
                 stop_tray_flash();
                 fde_float_close(&app);
+                notif_card_close_app(&app);
                 if let Some(ic) = def_icon {
                     let _ = tray.set_icon(Some(ic));
                 }
             }
         }
+    }
+    // 2026-12-24：静默同步精灵未读角标。
+    // 未读数变化（打开会话 / 已读 / my-unread 回填）走 flash=false 的 notify_unread —— 旧实现
+    // 只更新托盘 tooltip，精灵角标不动 → 线上出现「邦信红点 2、邦灵角标还是 3」。
+    // 🔴 2026-12-24 二改（截图反馈「邦灵未读数字不对」）：n==0 也必须同步 —— 托盘召唤/开机
+    // 自启会把精灵钉住（PET_PIN=true），上面 fde_float_close 被钉住挡掉、精灵留在屏上，
+    // 若只同步 n>0，已读清零后角标永远停在旧数字（截图为 2）。n==0 调 __fdeCount(0) 隐藏角标
+    // 并收掉旧消息气泡；窗口不存在时纯 no-op，不建窗、不重播入场、不响提示音。
+    if !alert_only {
+        fde_float_sync_badge(&app, n);
     }
     let want_flash = flash.unwrap_or(alert_only || n > 0);
     if want_flash {
@@ -6720,10 +8553,12 @@ fn notify_unread(
                 }
                 // 新消息：弹气泡 + 闪任务栏/托盘，但**绝不** bring_to_front 抢前台——
                 // 消息到达就抢焦点会让任务栏闪烁（需失焦才闪）失去意义，也违背微信式体验。
-                // 2026-11-16：气泡只在人真的离开时弹。主窗在前台（只是不在那个会话）时
-                // 精灵已经在右下角占位并响了提示音，再叠一张系统通知卡片会压在一起、
-                // 既看不清也吵；声音与文案由精灵承担即可。
-                if cn > 0 && away {
+                // 2026-12-24 老8 定：美化的自绘通知卡片（图2）是主提醒，必须始终保留——
+                // 原口径只在 away（窗口失焦/最小化）弹卡片，主窗在前台但看别的会话时只剩
+                // 精灵小气泡（图1），老8 反馈「原来的美化提示呢，下午这样蛮好的请保持」。
+                // 改为只要 alert（away 或消息不在当前会话）就弹卡片；卡片位置会自动上移到
+                // 精灵上方 8px（notif_card_pos），不会叠压。
+                if cn > 0 {
                     #[cfg(target_os = "windows")]
                     {
                         let t = title
@@ -6740,7 +8575,15 @@ fn notify_unread(
                                     format!("{cn} 条未读消息")
                                 }
                             });
-                        win_tray_balloon(&t, &b);
+                        // 2026-12-24：Windows 托盘气泡（系统渲染不可美化、不能带图）→ 自绘通知卡片
+                        notif_card_show(
+                            &app,
+                            &t,
+                            sender.as_deref().unwrap_or(""),
+                            &b,
+                            img.as_deref().unwrap_or(""),
+                            cn,
+                        );
                     }
                     // mac/linux 无托盘气泡 API，靠 Dock 弹跳 / 任务栏闪烁；这里不重复处理
                     #[cfg(not(target_os = "windows"))]
@@ -6790,7 +8633,13 @@ fn win_is_focused(app: tauri::AppHandle) -> bool {
 /// 且「窗口是否离开」只有 Rust 的 OS 级窗口状态判得准（前端 hasFocus 测不到最小化），
 /// 故判据放这里；前台聚焦时本命令直接返回、什么都不做（人正在看，不打扰）。
 #[tauri::command]
-fn away_notice(app: tauri::AppHandle, title: Option<String>, body: Option<String>) {
+fn away_notice(
+    app: tauri::AppHandle,
+    title: Option<String>,
+    body: Option<String>,
+    sender: Option<String>,
+    img: Option<String>,
+) {
     let away = match app.get_webview_window("main") {
         Some(w) => !w.is_focused().unwrap_or(true)
             || !w.is_visible().unwrap_or(true)
@@ -6823,7 +8672,15 @@ fn away_notice(app: tauri::AppHandle, title: Option<String>, body: Option<String
         let b = body
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "收到一条新消息".to_string());
-        win_tray_balloon(&t, &b);
+        // 2026-12-24：同上，自绘通知卡片替代系统气泡
+        notif_card_show(
+            &app,
+            &t,
+            sender.as_deref().unwrap_or(""),
+            &b,
+            img.as_deref().unwrap_or(""),
+            1,
+        );
     }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.request_user_attention(Some(UserAttentionType::Critical));
@@ -7672,6 +9529,10 @@ async fn win_auto_update(
     app: tauri::AppHandle,
     on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<String, String> {
+    // 2026-12-24 预发客户端不参与任何自动升级（不下载、不安装、不改写本机程序）
+    if server_config::is_stage() {
+        return Err("预发（stage）客户端不参与自动升级".to_string());
+    }
     // 2026-10-24：入口即落一行日志。真机排查时「整条链路一条日志都没有」是最难办的现场
     // （分不清是前端没调、IPC 没派发，还是命令内部卡在第一个阻塞点），先钉死这一点。
     #[cfg(windows)]
@@ -7846,6 +9707,10 @@ async fn win_patch_update(
     app: tauri::AppHandle,
     on_event: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<String, String> {
+    // 2026-12-24 预发客户端不参与自动升级
+    if server_config::is_stage() {
+        return Err("预发（stage）客户端不参与自动升级".to_string());
+    }
     #[cfg(windows)]
     upd_log("[入口] win_patch_update 收到调用");
     let prog = std::sync::Arc::new(Some(on_event));
@@ -8205,6 +10070,8 @@ fn show_main(app: &tauri::AppHandle) {
     stop_tray_flash();
     // 右下角 FDE 浮窗同步收起（点浮窗 / 从托盘唤起都会走到这里）
     fde_float_close(app);
+    // 新消息通知卡片一并收起（点卡片唤起主窗时，卡片已先 close，这里是幂等兜底）
+    notif_card_close_app(app);
     if let Some(tray) = app.tray_by_id("x8im-tray") {
         let _ = tray.set_tooltip(Some("邦信即时通讯"));
         let _ = tray.set_icon(Some(tray_icon_image()));
@@ -8281,7 +10148,10 @@ fn wake_existing_instance_window() -> bool {
             return 1;
         }
         let title = String::from_utf16_lossy(&buf[..n as usize]);
-        if title.contains("邦信 v") {
+        // 预览版窗口标题带「（预览版）」标记（旧构建曾用「（预发）」，兼容两种）：
+        // 生产与预览版可同时运行，唤醒时不能认错窗口
+        let is_stage_title = title.contains("（预览版）") || title.contains("（预发）");
+        if title.contains("邦信 v") && is_stage_title == crate::server_config::is_stage() {
             // 不看 IsWindowVisible：藏进托盘的窗口也要能还原出来（实测 ShowWindow 对隐藏窗有效）
             unsafe {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -8351,7 +10221,11 @@ fn si_log(msg: &str) {
     // 「第二次双击没反应 / 反而把第一个踢死」只能靠它定位（2026-10-23 实测需要）。
     use std::io::Write;
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let dir = std::path::Path::new(&local).join("BangXin");
+        let dir = std::path::Path::new(&local).join(if crate::server_config::is_stage() {
+            "BangXin-stage"
+        } else {
+            "BangXin"
+        });
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("single.log");
         if let Ok(md) = std::fs::metadata(&path) {
@@ -8435,8 +10309,10 @@ fn enforce_single_instance() {
     let runtime = std::env::var("XDG_RUNTIME_DIR")
         .or_else(|_| std::env::var("TMPDIR"))
         .unwrap_or_else(|_| "/tmp".to_string());
-    let path = std::path::Path::new(&runtime)
-        .join(format!("com.x8fde.im-onlyone-{uid}.sock"));
+    let path = std::path::Path::new(&runtime).join(format!(
+        "com.x8fde.im-onlyone-{uid}{}.sock",
+        if crate::server_config::is_stage() { "-stage" } else { "" }
+    ));
 
     match std::os::unix::net::UnixListener::bind(&path) {
         Ok(listener) => {
@@ -8542,7 +10418,13 @@ fn enforce_single_instance() {
         return;
     }
 
-    let name: Vec<u16> = std::ffi::OsStr::new("com.x8fde.im-x8im-onlyone")
+    // 预发客户端用独立互斥体：与生产客户端可同时运行（数据目录也已隔离）
+    let mutex_name = if server_config::is_stage() {
+        "com.x8fde.im-x8im-onlyone-stage"
+    } else {
+        "com.x8fde.im-x8im-onlyone"
+    };
+    let name: Vec<u16> = std::ffi::OsStr::new(mutex_name)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -8639,11 +10521,53 @@ async fn x8_restart(app: tauri::AppHandle) -> Result<String, String> {
 ///
 /// 只存 token + 记住我时的账号密码（与原 localStorage `x8_saved_pass` 同口径），
 /// 文件落在当前用户自己的 AppData 下；退出登录时前端会显式清掉。
+/// 另一环境的 auth.json（正式 ↔ 尝鲜）：用于切换环境时沿用最近一次登录，避免重新扫码。
+fn x8_auth_other_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let (var, id) = if server_config::is_stage() {
+            ("APPDATA", "com.x8fde.im")
+        } else {
+            ("LOCALAPPDATA", "com.x8fde.im-stage")
+        };
+        let base = std::env::var_os(var)?;
+        let p = std::path::PathBuf::from(base).join(id).join("auth.json");
+        if p.is_file() { Some(p) } else { None }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 fn x8_auth_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
     let dir = app.path().app_data_dir().map_err(|e| format!("appdata: {e}"))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-    Ok(dir.join("auth.json"))
+    let cur = dir.join("auth.json");
+    // 🔴 2026-12-25：切正式↔尝鲜时沿用另一环境最近的登录态（token 同库通用），不再重新扫码。
+    // 仅当对方文件更新且带 token 时复制；登录失效被清空后本文件更新，不会再来回倒灌。
+    if let Some(other) = x8_auth_other_file() {
+        let ok_tok = std::fs::read_to_string(&other)
+            .map(|s| {
+                s.contains("\"token\":\"")
+                    && !s.contains("\"token\":\"\"")
+            })
+            .unwrap_or(false);
+        if ok_tok {
+            let cm = std::fs::metadata(&cur).and_then(|m| m.modified()).ok();
+            let om = std::fs::metadata(&other).and_then(|m| m.modified()).ok();
+            let take = match (cm, om) {
+                (None, Some(_)) => true,
+                (Some(c), Some(o)) => o > c,
+                _ => false,
+            };
+            if take {
+                let _ = std::fs::copy(&other, &cur);
+            }
+        }
+    }
+    Ok(cur)
 }
 
 #[tauri::command]
@@ -8948,6 +10872,128 @@ fn spawn_self_restart() -> Result<(), String> {
     Ok(())
 }
 
+/// 2026-12-24 预览版（尝鲜）内置开关：按指定环境重新拉起自身。
+/// `mode`: Some("stage") 强制预览 / Some("prod") 强制正式 / None 走默认判定（preview.on 标记）。
+/// 会剥离旧的环境参数与重启标记，避免越叠越多导致互相覆盖。
+fn spawn_self_with_env(mode: Option<&str>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut cmd = std::process::Command::new(&exe);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--env" {
+            i += 2; // 连同值一起剥离
+            continue;
+        }
+        if a.starts_with("--env=")
+            || a.eq_ignore_ascii_case("--stage")
+            || a.eq_ignore_ascii_case("--prod")
+            || a == "--x8-restart"
+            || a.starts_with("--x8-parent=")
+        {
+            i += 1;
+            continue;
+        }
+        cmd.arg(a);
+        i += 1;
+    }
+    if let Some(m) = mode {
+        cmd.arg("--env").arg(m);
+    }
+    cmd.arg("--x8-restart");
+    cmd.arg(format!("--x8-parent={}", std::process::id()));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    Ok(())
+}
+
+/// 预览版开关查询：给前端「个人资料 → 尝鲜模式」做状态与能力探测。
+/// 老客户端没有该命令（HTTP 桥 404→IPC 报 unknown command），前端据此隐藏开关。
+#[tauri::command]
+fn x8_preview_status() -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "preview": server_config::is_stage(),
+        "flag": server_config::preview_flag_on(),
+        "forced": server_config::stage_forced().is_some(),
+    }))
+}
+
+/// 切换尝鲜（预览版）模式：写/删 preview.on 标记后以对应环境重启本进程。
+///   on=true  → 写标记，按默认判定重启（下一进程 is_stage()=true → stage.x8fde.com、独立数据目录）
+///   on=false → 删标记，强制 `--env prod` 重启回正式版
+#[tauri::command]
+async fn x8_preview_set(app: tauri::AppHandle, on: bool) -> Result<String, String> {
+    server_config::set_preview_flag(on)?;
+    spawn_self_with_env(if on { None } else { Some("prod") })?;
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    })
+    .await;
+    app.exit(0);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        wx_sidecar::stop_all_fast();
+        std::process::exit(0);
+    });
+    Ok("restarting".into())
+}
+
+/// buildTag 比较用数字（"1224-1559" → 12241559）；拿不到返回 0。
+fn build_tag_num(s: &str) -> u64 {
+    let d: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    d.parse::<u64>().unwrap_or(0)
+}
+
+/// 尝鲜模式自动转正（2026-12-24）：预览版是从「尝鲜模式」开关进入的（preview.on），
+/// 启动时对比正式版与预览版 buildTag；正式版已追上/更新（prod >= stage）即说明
+/// 这次尝鲜内容已经正式发布 → 清掉标记并自动重启回正式版（手动 --env stage 开发调试不触发）。
+fn preview_graduate_check() {
+    if !server_config::is_stage()
+        || !server_config::preview_flag_on()
+        || server_config::stage_forced().is_some()
+    {
+        return;
+    }
+    // 等界面与网络都就绪再判，避免启动瞬间网络栈未就绪误判（拉不到就保持预览版，下次再查）
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let fetch_tag = |url: &str| -> Option<String> {
+        let c = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(4))
+            .build()
+            .ok()?;
+        let v: serde_json::Value = c.get(url).send().ok()?.json().ok()?;
+        v.get("buildTag")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let prod_tag = match fetch_tag(&format!("{}/app/version.json", server_config::DEFAULT_SERVER)) {
+        Some(t) => t,
+        None => return,
+    };
+    let stage_tag = match fetch_tag(&format!("{}/app/version.json", server_config::STAGE_SERVER)) {
+        Some(t) => t,
+        None => return,
+    };
+    let (p, s) = (build_tag_num(&prod_tag), build_tag_num(&stage_tag));
+    if s == 0 || p < s {
+        return; // 预览版仍是更新的 → 继续尝鲜
+    }
+    let _ = server_config::set_preview_flag(false);
+    if spawn_self_with_env(Some("prod")).is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        wx_sidecar::stop_all_fast();
+        std::process::exit(0);
+    }
+}
+
 /// 分诊探针：`im.x8fde.com:443` 至少能建 TCP 连接。
 ///
 /// 目的不是测服务健康，而是把两类故障分开 —— 这两类的正确处置完全相反：
@@ -9114,6 +11160,17 @@ async fn x8_rebuild_ui(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 fn main() {
+    // 2026-12-24 预发环境（--env stage / X8_ENV=stage）：
+    //   站点/前端/热更源 → https://stage.x8fde.com；
+    //   Tauri 的应用数据目录整体改到独立根（com.x8fde.im-stage），WebView2 用户数据
+    //   （登录态/localStorage）、fe 热更包、mail.db、auth.json 全与生产隔离，可与生产同开。
+    let mut context = tauri::generate_context!();
+    if server_config::is_stage() {
+        let root = server_config::stage_data_root();
+        context.config_mut().app.app_directories_override =
+            Some(tauri::utils::config::AppDirectoriesOverride::Root(root));
+    }
+
     // 2026-10-23 老8：先上硬单实例锁，再初始化任何 GUI/WebView（顺序不能反，
     // 反了会先闪一下登录窗再退出，观感像崩溃）。
     #[cfg(target_os = "windows")]
@@ -9138,6 +11195,15 @@ fn main() {
             get_rustdesk_id,
             open_rustdesk,
             close_rustdesk,
+            // 2026-12-24 TailRemote 连接层（迁移方案 v2）：被控端起 host 取 URL / 结束回收 / 控制端开 WebView 窗口
+            assist_tailremote_install,
+            assist_tailremote_start,
+            assist_tailremote_stop,
+            assist_viewer_close,
+            assist_open_viewer,
+            assist_pick_viewer_url,
+            assist_viewer_net,
+            assist_rdp_state,
             // ⚠️ 2026-10-16 教训：新增命令**四处都要同步** —— 这里（generate_handler!）、
             // build.rs 的命令名单（生成 permissions/*.toml）、capabilities/remote.json
             // （远端页面 ACL 放行）、以及函数本身的 #[tauri::command]。
@@ -9172,6 +11238,13 @@ fn main() {
             open_workbench,
             // 扩展面板（2026-10-24）：小程序独立内嵌窗口单例 ext-<appId>
             ext_open_window,
+            link_preview_window,
+            // 2026-12-25 邦信 × X8 统一入口（ACL 六处同步）
+            x8_probe,
+            x8_open,
+            // 2026-12-25 独立会议子窗口（B 方案）
+            meeting_window_open,
+            meeting_window_close,
             ext_close_window,
             ext_focus_window,
             open_in_browser,
@@ -9184,6 +11257,11 @@ fn main() {
             reveal_file,
             notify_unread,
             away_notice,
+            // 2026-12-24 新消息通知卡片（自绘，替代系统托盘气泡）
+            notif_card_close,
+            notif_card_click,
+            notif_card_hold,
+            notif_card_fit,
             // 2026-10-22 右下角卡通 FDE 浮窗（微信式新消息头像提醒）
             fde_float_show,
             fde_float_hide,
@@ -9225,6 +11303,9 @@ fn main() {
             win_patch_update,
             // 2026-10-28 应用内自重启（替代不可靠的 plugin:process|restart）
             x8_restart,
+            // 2026-12-24 预览版（尝鲜）内置开关：状态查询 + 切换并重启
+            x8_preview_status,
+            x8_preview_set,
             // 2026-11-05 换版导航收归宿主（页面自己 location.replace 会被 WebView2 吞掉）
             x8_nav,
             // 2026-11-13 刷新链重做：主通道（Rust 自拼 URL 导航）+ 兜底（eval 导航→重建主窗）
@@ -9285,6 +11366,44 @@ fn main() {
             // 2026-11-16 IPC 卡死定性探针：同步/异步双 ping，只回不卡（四处同步）
             ipc_probe::x8_ping,
             ipc_probe::x8_ping_async,
+            // 2026-12-23 Mac 另存为原生 IPC 通道（绕开不可达的本地回环 HTTP）
+            mac_save_as
+        ])
+        .setup(|app| {
+            // 商业化：先加载 server.json / X8_SERVER，后续所有导航、升级、回调都读它
+            server_config::init(app.handle());
+            // 2026-12-24 预发环境：主窗标题恒带「（预发）」标记，一眼区分生产/预发窗口
+            // （前端会随会话改标题，这里持续补齐后缀）
+            if server_config::is_stage() {
+                let h = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    if let Some(w) = h.get_webview_window("main") {
+                        if let Ok(t) = w.title() {
+                            if !t.contains("（预览版）") {
+                                let _ = w.set_title(&format!("{t}（预览版）"));
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                });
+            }
+            // 2026-12-24 尝鲜模式自动转正：仅「内置开关」进入的预览版才检查（手动 --env stage 开发调试不抢）
+            if server_config::is_stage()
+                && server_config::preview_flag_on()
+                && server_config::stage_forced().is_none()
+            {
+                std::thread::spawn(|| {
+                    preview_graduate_check();
+                });
+            }
+            #[cfg(not(target_os = "windows"))]
+            if let Some(w) = app.get_webview_window("main") {
+                let url = server_config::app_entry(&app.package_info().version.to_string());
+                if let Ok(u) = url.parse() {
+                    let _ = w.navigate(u);
+                }
+            }
+
             mac_save_as
         ])
         .setup(|app| {
@@ -9346,7 +11465,10 @@ fn main() {
             // 2026-11-13：自动落盘文件保留期清理（下载/downfiles，默认 10 天，最少 1 天）
             spawn_retention_cleaner();
             // 2026-11-14 开机自启动：默认开启 + 每次启动对齐系统自启动项（失败只记日志）
-            autostart_boot_sync();
+            // 预发客户端不写系统自启
+            if !server_config::is_stage() {
+                autostart_boot_sync();
+            }
             // 2026-11-07 新邮件轮询（30 分钟 / 9-18 点 / 固定相位抖动 / 启动补查）
             mail::spawn_poller(app.handle().clone());
             // 2026-11-07 P2-8 探针：Linux WebKitGTK 默认 enable-webrtc=FALSE，wry 没开。
@@ -9680,12 +11802,17 @@ fn main() {
             });
             // 2026-10-26 重写：升级调度交给 updater 模块——启动 8 秒首检，之后每 15 分钟复查。
             // 完全不经过前端 IPC，IPC 全挂也能升上去（前端点按钮只是「立刻跑一次」的加速器）。
+            // 预发客户端不起升级调度器（连 sweep_updates 清理共享安装目录都不要碰）
             #[cfg(windows)]
-            updater::spawn_scheduler(app.handle().clone());
+            if !server_config::is_stage() {
+                updater::spawn_scheduler(app.handle().clone());
+            }
             // 2026-11-02 macOS：同一套静默口径（启动 60s 首检 + 15 分钟复查），
             // 但走的是独立端点 latest-mac.json，与 Windows 的升级状态机互不干扰。
             #[cfg(target_os = "macos")]
-            mac_updater::spawn_scheduler(app.handle().clone());
+            if !server_config::is_stage() {
+                mac_updater::spawn_scheduler(app.handle().clone());
+            }
             // 2026-11-02 白屏自愈：后台线程每 30s 探一次系统是否睡过（墙钟前进远超轮询间隔 =
             // sleep/hibernate，Instant 不可靠故只用 SystemTime）。唤醒后置位 RESUME_RELOAD；
             // 主窗当时正显示则立即 reload 恢复白屏，否则留给下次 show_main（托盘双击/菜单打开）。
@@ -9718,6 +11845,14 @@ fn main() {
             //   main      → 不退出，藏到托盘（IM 常规行为）
             //   workbench → 真关闭，并把主窗邦信唤到前台（关闭 = 返回 IM）
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // 2026-12-25：有框最大化窗点系统标题栏 ✕ 时，同步收掉 TailRemote host
+                // （否则被控端还在采集、token 未轮换）；VIEWER_STOPPING 防 w.close() 递归。
+                if window.label() == "assist-viewer" {
+                    let app = window.app_handle();
+                    tailremote_stop_sync(&app);
+                    show_main(&app);
+                    return;
+                }
                 if window.label() == "main" {
                     api.prevent_close();
                     // 2026-11-17 A：藏到托盘的前提是「托盘那个图标真能点」。
@@ -9726,6 +11861,23 @@ fn main() {
                     // 先就地重注册一次；仍拿不到矩形（含图标被折进溢出面板）就**降级最小化**：
                     // 窗口留在任务栏，人还能点回来，绝不制造「窗口和托盘同时消失」的死局。
                     let app = window.app_handle();
+                    // 2026-12-25 老8：主窗点 ✕（藏到托盘）时把当前远程协助一并结束 ——
+                    //   ① 本机有独立远程窗（assist-viewer）或被控 host 在线 → 收窗 + 停 TailRemote；
+                    //   ② 前端收到 x8-assist-main-closed 事件后把服务端会话收尾（accepted→r=end，
+                    //      pending/starting→r=cancel），对端卡片与远程窗随之结束。
+                    // 放后台线程：CLI stop/rotate-token 是阻塞调用（数秒），不能卡住窗口关闭。
+                    {
+                        let has_viewer = app.get_webview_window("assist-viewer").is_some();
+                        let host_on = ASSIST_HOST_ON.load(std::sync::atomic::Ordering::Acquire);
+                        // app 是 &AppHandle，显式解引用 clone 出 owned handle 才能 move 进线程
+                        let app2: tauri::AppHandle = (*app).clone();
+                        std::thread::spawn(move || {
+                            evq::push(&app2, "x8-assist-main-closed", serde_json::json!({}));
+                            if has_viewer || host_on {
+                                tailremote_stop_sync(&app2);
+                            }
+                        });
+                    }
                     // 2026-11-17 C：这条链此前**一行日志都没有** —— 现场「点 X 没反应」时
                     // 既看不出 CloseRequested 到没到、也看不出 hide 成没成。入口先落一笔：
                     // vis_before 用 Win32 查（tauri 的 is_visible 读的是会失同步的标志位）。
@@ -9773,12 +11925,17 @@ fn main() {
                             }
                         }
                     }
-                } else {
+                } else if window.label() == "workbench" {
                     show_main(window.app_handle());
                 }
+                // 2026-12-24 老8「通知卡片隐藏后不需要自动打开邦信」：
+                // 只有 workbench 关闭才代表「返回 IM」。其它浮窗（notif-card / fde-float /
+                // fde-upd / link-preview / assist-viewer）关闭一律只关自己 —— 原先 else
+                // 兜底对所有非 main 窗都 show_main，通知卡片点 ✕ 或 8s 自动收起都会把
+                // 主窗强行弹到前台，严重干扰正在做的工作。
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|_app, event| {
             // 2026-10-16 老8 定「用完就 kill」的兜底：邦信退出时把按需拉起的 X8Assist
@@ -9791,6 +11948,10 @@ fn main() {
                     // 2026-11-10 老8 定：邦信关 → WX 消息插件必关
                     wx_sidecar::stop_all();
                     kill_rustdesk_procs();
+                    // 2026-12-24 老8 定「用完就消除」：TailRemote host 兜底收掉
+                    //（会话没收尾就退客户端的情况；只关进程不卸载，程序文件随邦信常驻）
+                    #[cfg(windows)]
+                    tailremote_kill_procs_blocking();
                 }
                 // 2026-10-19 修「窗口最小化后无法恢复」：macOS 点 Dock 图标 / LaunchServices
                 // 激活会向已运行实例发 reopen 事件，此前无人处理 → 最小化的窗口永远回不来，

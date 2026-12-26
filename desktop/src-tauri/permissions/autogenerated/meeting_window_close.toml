@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-meeting-window-close"
+description = "Enables the meeting_window_close command without any pre-configured scope."
+commands.allow = ["meeting_window_close"]
+
+[[permission]]
+identifier = "deny-meeting-window-close"
+description = "Denies the meeting_window_close command without any pre-configured scope."
+commands.deny = ["meeting_window_close"]

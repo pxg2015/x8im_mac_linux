@@ -56,12 +56,10 @@ const LATEST_URL: &str = "https://im.x8fde.com/app/latest.json";
 /// 启动后首次检查的延迟。60 秒太长（用户打开就想升），8 秒足够等网络栈就绪。
 const FIRST_CHECK_SECS: u64 = 8;
 /// 定期复查间隔（秒）。这是「用户没点按钮也能升上去」的兜底保险。
-/// 🔴 2026-10-26 老8 两次撞上「发完版还显示旧版」：
-/// · 900s(15min)：11:33 发版 → 11:44:40 才升；
-/// · 180s(3min) ：12:06:10 发版 → 12:05:53 刚查过 → 12:08:53 才升（差 17 秒擦肩）。
-/// 结论：只要轮询，发布点与复查点的「相位差」就会制造盲区。收到 **60 秒**，
-/// 盲区压到 1 分钟以内；latest.json 约 500 字节，每分钟一次 ≈ 每天 0.7MB，可忽略。
-const RECHECK_SECS: u64 = 60;
+/// 🔴 2026-12-23 老8 定「不能浪费资源」：60s → 300s。
+/// 错峰闸门 NEXT_AUTO_AT 已存在，5min 延迟对静默升级无感；
+/// 用户点版本号（manual）不受此限，立即触发。
+const RECHECK_SECS: u64 = 300;
 /// 连续失败退避上限（秒）：失败次数越多间隔越长，避免弱网环境死循环刷请求。
 const BACKOFF_MAX_SECS: u64 = 3600;
 /// 同一版本「自动拉起安装向导」的最小间隔（秒）。用户取消后 6 小时内不再自动弹，
@@ -327,6 +325,10 @@ fn fire_plain(app: &tauri::AppHandle, phase: Phase, err: &str) {
 /// `why`：`"auto"`（启动自检 / 定时复查）或 `"manual"`（用户点「立即升级」）。
 /// 唯一区别：manual 会清掉「稍后提醒」静默并立即执行；auto 在静默期内跳过。
 pub fn kick(app: &tauri::AppHandle, why: &str) -> bool {
+    // 2026-12-24 预览版通道：stage 客户端改为读「预发自己的」latest.json
+    // （ServerConfig::latest_json() 在 stage 下已指向 https://stage.x8fde.com/app/latest.json），
+    // 与生产升级通道隔离：平时预览发版只动 stage 清单，正式发版才动生产清单。
+    // 尝鲜模式用户只升预览版；正式版追上（prod >= stage buildTag）后由 preview_graduate_check 转正。
     if why == "manual" {
         save_snooze(0);
     }

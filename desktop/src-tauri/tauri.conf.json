@@ -1,6 +1,6 @@
 {
   "productName": "BangXin",
-  "version": "1.7.76",
+  "version": "1.7.109",
   "identifier": "com.x8fde.im",
   "build": {
     "frontendDist": "../dist"

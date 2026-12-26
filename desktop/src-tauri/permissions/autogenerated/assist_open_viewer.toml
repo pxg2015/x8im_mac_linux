@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-assist-open-viewer"
+description = "Enables the assist_open_viewer command without any pre-configured scope."
+commands.allow = ["assist_open_viewer"]
+
+[[permission]]
+identifier = "deny-assist-open-viewer"
+description = "Denies the assist_open_viewer command without any pre-configured scope."
+commands.deny = ["assist_open_viewer"]

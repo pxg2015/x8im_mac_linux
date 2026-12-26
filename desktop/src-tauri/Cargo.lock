@@ -6174,10 +6174,11 @@ dependencies = [
 
 [[package]]
 name = "x8im"
-version = "1.0.0"
+version = "1.7.70"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "getrandom 0.3.4",
  "image",
  "imap",
@@ -6195,6 +6196,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-process",

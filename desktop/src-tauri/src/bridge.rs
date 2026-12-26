@@ -73,6 +73,11 @@ pub(crate) fn x8bridge_dispatch(
     let ob = |k: &str| bridge_argv(a, k).and_then(|x| x.as_bool());
 
     match cmd {
+        // 真实客户端版本：WebView2 的 IPC 回包失效时，getVersion()/plugin:app|version
+        // 都会永久 pending，前端只能拿构建期界面版本号冒充 → 旧客户端误判「已是最新」永远升不上去。
+        // 走本地 HTTP 桥直接读安装包版本，稳定可靠（2026-12-25）。
+        "plugin:app|version" => Ok(json!(app.package_info().version.to_string())),
+
         // ── 刷新 / 生命周期（P0：老8「点版本更新刷新不动，只能关掉邦信重开」）──
         // 这三条内部要等 2.2~2.6 秒判断导航是否真的提交，绝不能阻塞 HTTP 线程：
         // spawn 后立刻回 started，前端拿到回执就收工，真正的导航由 Rust 自己走。
@@ -94,6 +99,12 @@ pub(crate) fn x8bridge_dispatch(
         }
         "x8_nav" => bridge_to_json(x8_nav(app.clone(), sv("target"))),
         "x8_restart" => bridge_to_json(tauri::async_runtime::block_on(x8_restart(app.clone()))),
+        // 2026-12-24 预览版（尝鲜）内置开关
+        "x8_preview_status" => bridge_to_json(x8_preview_status()),
+        "x8_preview_set" => bridge_to_json(tauri::async_runtime::block_on(x8_preview_set(
+            app.clone(),
+            bv("on", false),
+        ))),
 
         // ── 落盘 / 文件（7 个）──
         // 单次 base64 可达数 MB，路由层的 body 上限已放到 20MB。
@@ -154,6 +165,28 @@ pub(crate) fn x8bridge_dispatch(
             sv("url"),
             bridge_argv(a, "w").and_then(|x| x.as_f64()).unwrap_or(900.0),
             bridge_argv(a, "h").and_then(|x| x.as_f64()).unwrap_or(700.0),
+        ))),
+        "link_preview_window" => bridge_to_json(tauri::async_runtime::block_on(link_preview_window(
+            app.clone(),
+            sv("url"),
+        ))),
+        "x8_probe" => bridge_to_json(tauri::async_runtime::block_on(x8_probe(sv("base_url")))),
+        "x8_open" => bridge_to_json(tauri::async_runtime::block_on(x8_open(
+            app.clone(),
+            sv("base_url"),
+            sv("path"),
+            bridge_argv(a, "carrier").and_then(|x| x.as_str()).map(|x| x.to_string()),
+            ob("focus_only"),
+            osv("win_key"),
+            osv("title"),
+        ))),
+        "meeting_window_open" => bridge_to_json(tauri::async_runtime::block_on(meeting_window_open(
+            app.clone(),
+            sv("mid"),
+            sv("tk"),
+        ))),
+        "meeting_window_close" => bridge_to_json(tauri::async_runtime::block_on(meeting_window_close(
+            app.clone(),
         ))),
         "ext_close_window" => bridge_to_json(tauri::async_runtime::block_on(ext_close_window(
             app.clone(),
@@ -286,6 +319,9 @@ pub(crate) fn x8bridge_dispatch(
             osv("title"),
             osv("body"),
             ob("inCurrent"),
+            // 2026-12-24 通知卡片：发送人 + 图片 URL（与 Rust 命令签名同步）
+            osv("sender"),
+            osv("img"),
         )),
         "fde_float_show" => bridge_to_json(fde_float_show(
             app.clone(),
@@ -331,7 +367,13 @@ pub(crate) fn x8bridge_dispatch(
         "pet_set_avatar" => Ok(json!(pet_set_avatar(app.clone(), sv("url")))),
         "pet_set_size" => Ok(json!(pet_set_size(app.clone(), sv("size")))),
         "away_notice" => {
-            away_notice(app.clone(), osv("title"), osv("body"));
+            away_notice(
+                app.clone(),
+                osv("title"),
+                osv("body"),
+                osv("sender"),
+                osv("img"),
+            );
             Ok(json!(null))
         }
 

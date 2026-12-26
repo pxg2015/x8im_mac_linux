@@ -3,8 +3,10 @@
   "description": "允许配置的站点域名页面调用 X8.IM 客户端本地命令（远程域通配，运行时按 server.json 校验导航）",
   "windows": [
     "main",
+    "meeting",
     "fde-float",
-    "fde-upd"
+    "fde-upd",
+    "notif-card"
   ],
   "remote": {
     "urls": [
@@ -32,6 +34,13 @@
     "allow-get-rustdesk-id",
     "allow-open-rustdesk",
     "allow-close-rustdesk",
+    "allow-assist-tailremote-install",
+    "allow-assist-tailremote-start",
+    "allow-assist-tailremote-stop",
+    "allow-assist-open-viewer",
+    "allow-assist-pick-viewer-url",
+    "allow-assist-viewer-net",
+    "allow-assist-rdp-state",
     "allow-ensure-rustdesk",
     "allow-ensure-assist-server",
     "allow-assist-idle-reap",
@@ -41,6 +50,8 @@
     "allow-mac-upd-status",
     "allow-mac-upd-snooze",
     "allow-open-workbench",
+    "allow-meeting-window-open",
+    "allow-meeting-window-close",
     "allow-p2p-sidecar-info",
     "allow-p2p-sc-open",
     "allow-p2p-sc-send",
@@ -87,7 +98,12 @@
     "allow-ext-open-window",
     "allow-ext-close-window",
     "allow-ext-focus-window",
+    "allow-link-preview-window",
+    "allow-x8-probe",
+    "allow-x8-open",
     "allow-x8-restart",
+    "allow-x8-preview-status",
+    "allow-x8-preview-set",
     "allow-x8-nav",
     "allow-x8-reload-ui",
     "allow-x8-rebuild-ui",
@@ -131,6 +147,10 @@
     "allow-autostart-set",
     "allow-x8-ping",
     "allow-x8-ping-async",
-    "allow-mac-save-as"
+    "allow-mac-save-as",
+    "allow-notif-card-close",
+    "allow-notif-card-click",
+    "allow-notif-card-hold",
+    "allow-notif-card-fit"
   ]
 }

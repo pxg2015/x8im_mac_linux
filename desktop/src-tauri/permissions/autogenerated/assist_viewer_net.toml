@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-assist-viewer-net"
+description = "Enables the assist_viewer_net command without any pre-configured scope."
+commands.allow = ["assist_viewer_net"]
+
+[[permission]]
+identifier = "deny-assist-viewer-net"
+description = "Denies the assist_viewer_net command without any pre-configured scope."
+commands.deny = ["assist_viewer_net"]

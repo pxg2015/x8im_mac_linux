@@ -89,6 +89,18 @@ pub fn install<R: Runtime>(app: &tauri::AppHandle<R>) {
         eprintln!("[x8][local-assets] main 窗口未找到，跳过（走网络）");
         return;
     };
+    install_win(app, &win);
+}
+
+/// 对指定窗口挂本地热更资源托管（2026-12-25 独立会议子窗口复用同一版界面）
+pub fn install_win<R: Runtime>(app: &tauri::AppHandle<R>, win: &tauri::WebviewWindow<R>) {
+    if active_root(app).is_none() {
+        crate::fe_update::log("[x8][local-fe] 未启用本地资源（走网络）");
+        return;
+    }
+    let root_log = active_root(app);
+    let app_for_handler = app.clone();
+
     let dir_for_log = dir.clone();
     let ret = win.with_webview(move |w| unsafe {
         let controller = w.controller();

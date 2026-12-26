@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-assist-rdp-state"
+description = "Enables the assist_rdp_state command without any pre-configured scope."
+commands.allow = ["assist_rdp_state"]
+
+[[permission]]
+identifier = "deny-assist-rdp-state"
+description = "Denies the assist_rdp_state command without any pre-configured scope."
+commands.deny = ["assist_rdp_state"]

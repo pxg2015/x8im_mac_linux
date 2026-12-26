@@ -1,6 +1,6 @@
 [package]
 name = "x8im"
-version = "1.0.0"
+version = "1.7.70"
 edition = "2021"
 
 [build-dependencies]
@@ -93,6 +93,10 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Wind
 # 已在 Cargo.lock 中，不新增下载）。Win32_UI_Shell 提供 SHCreateMemStream。
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_System_Com"] }
+# 2026-12-16 前端产物本机热更：解服务器下发的 fe-<ver>.tar.gz（deflate 用 miniz_oxide，
+# 与既有依赖同源，离线缓存可构建）。
+tar = "0.4"
+flate2 = "1"
 
 # ── 2026-10-23 体积优化（安装包瘦身 50MB → 约 31MB）──
 # 实测：未加本段时 x8im.exe = 38.7MB（release 默认 opt-level=3 + lto=false + strip=false）。

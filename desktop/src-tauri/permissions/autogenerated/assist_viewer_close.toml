@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-assist-viewer-close"
+description = "Enables the assist_viewer_close command without any pre-configured scope."
+commands.allow = ["assist_viewer_close"]
+
+[[permission]]
+identifier = "deny-assist-viewer-close"
+description = "Denies the assist_viewer_close command without any pre-configured scope."
+commands.deny = ["assist_viewer_close"]

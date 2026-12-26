@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-x8-preview-set"
+description = "Enables the x8_preview_set command without any pre-configured scope."
+commands.allow = ["x8_preview_set"]
+
+[[permission]]
+identifier = "deny-x8-preview-set"
+description = "Denies the x8_preview_set command without any pre-configured scope."
+commands.deny = ["x8_preview_set"]

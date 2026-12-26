@@ -249,6 +249,15 @@ fn emit_stage(app: &tauri::AppHandle, stage: &str, got: u64, total: u64, err: &s
 // ???:???,???
 // ---------------------------------------------------------------------------
 
+/// 构造升级器：禁用系统代理（Linux AppImage 通道；macOS 2026-12-23 起已改 curl + mac.sh，
+/// 完全绕开 reqwest，见下方 mac_latest_ver / mac_run_install）。
+/// 2026-12-21：开着系统代理/代理软件时，reqwest 的 check/download 会卡在代理上
+/// 且无超时，导致 BUSY 永久占用、升级无任何反应；升级直连我们自己的服务器即可。
+#[cfg(target_os = "linux")]
+fn build_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let manifest = crate::server_config::get().latest_json();
+
 /// ?? `true` = ??????? `available`(? emit `x8-upd-ask`)?
 /// ?????:???????
 /// 2026-12-21:macOS ???????/?????,reqwest ? check/download ??????
@@ -261,6 +270,10 @@ fn build_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater
         .build()
         .map_err(|e| format!("?????????: {e}"))
 }
+
+/// 带硬超时的 check：底层 reqwest 若卡在同步阻塞调用里，tokio timeout 无法打断，
+/// 因此在独立线程里跑 check，调用方最多等 secs+5 秒一定返回。
+#[cfg(target_os = "linux")]
 
 /// ????? check:?? reqwest ??????????,tokio timeout ????,
 /// ????????? check,?????? secs+5 ??????
@@ -285,6 +298,57 @@ fn check_with_timeout(
         Err(_) => Err(format!("??????({secs} ????)")),
     }
 }
+
+/// 用 /usr/bin/curl 直连升级清单拿 mac 版本号（--noproxy '*' 绕开系统代理）。
+/// 2026-12-23：reqwest 在 macOS 上被系统代理/网络栈卡住时会秒报「检查更新超时（20 秒无响应）」，
+/// 用户点「立即更新」反复失败且老客户端自己升不上去；curl 是系统自带二进制，与 mac.sh 同源。
+#[cfg(target_os = "macos")]
+fn mac_latest_ver() -> Result<String, String> {
+    let url = crate::server_config::get().mac_latest_json();
+    let out = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-fsSL",
+            "--noproxy",
+            "*",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "20",
+            &url,
+        ])
+        .output()
+        .map_err(|e| format!("检查更新启动失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "检查更新失败: {}",
+            if stderr.is_empty() {
+                format!("curl 退出码 {:?}", out.status.code())
+            } else {
+                stderr
+            }
+        ));
+    }
+    let body = String::from_utf8_lossy(&out.stdout);
+    let j: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("升级清单解析失败: {e}"))?;
+    let ver = j
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ver.is_empty() {
+        return Err("升级清单缺少 version 字段".to_string());
+    }
+    Ok(ver)
+}
+
+/// 拿到远端版本号后的公共裁决：同版/旧版一律忽略，稍后提醒期内不打扰，否则进入 available。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn probe_ver(app: &tauri::AppHandle, ver: &str, cur: &str) -> Result<bool, String> {
+    // 2026-12-17：兜底拦截「不高于当前版本」的新版（同版/旧版绝不能再提示升级）
+    if !ver_ge(ver, cur) {
 
 /// mac ?? probe:curl ? latest-mac.json ???(?? reqwest)?
 #[cfg(target_os = "macos")]
@@ -371,21 +435,52 @@ fn probe(app: &tauri::AppHandle) -> Result<bool, String> {
     let already = s.stage == "available" && s.ver == ver;
     st_set(|t| {
         t.stage = "available".to_string();
-        t.ver = ver.clone();
-        t.cur = cur.clone();
+        t.ver = ver.to_string();
+        t.cur = cur.to_string();
         t.got = 0;
         t.total = 0;
         t.err.clear();
     });
     if !already {
-        emit_ask(app, &ver, &cur);
+        emit_ask(app, ver, cur);
     }
     Ok(true)
+}
+
+/// 返回 `true` = 发现新版并进入 `available`（已 emit `x8-upd-ask`）。Linux AppImage 通道。
+#[cfg(target_os = "linux")]
+fn probe(app: &tauri::AppHandle) -> Result<bool, String> {
+    let found = check_with_timeout(app, 20)?;
+    let cur = app.package_info().version.to_string();
+    let Some(update) = found else {
+        // 回到 idle：之前提示过的版本已经装上了（或服务器收回），前端据此收起确认条
+        st_set(|s| {
+            if s.stage == "available" || s.stage == "idle" {
+                s.stage = "idle".to_string();
+                s.ver.clear();
+                s.got = 0;
+                s.total = 0;
+            }
+        });
+        mac_log("[mac-upd] 已是最新版本");
+        return Ok(false);
+    };
+    probe_ver(app, &update.version, &cur)
+}
+
+/// macOS 版：curl 直连 latest-mac.json，只检查、不安装。
+#[cfg(target_os = "macos")]
+fn probe(app: &tauri::AppHandle) -> Result<bool, String> {
+    let ver = mac_latest_ver()?;
+    let cur = app.package_info().version.to_string();
+    probe_ver(app, &ver, &cur)
 }
 
 // ---------------------------------------------------------------------------
 // ???:????? ? ?? ? ?? ? ????
 // ---------------------------------------------------------------------------
+
+/// 返回安装成功的版本号；`"no-update"` = 复查时已无新版（服务器刚对齐）。Linux AppImage 通道。
 
 /// macOS:2026-12-23 ?? curl + mac.sh ?? reqwest ???
 /// reqwest ??? mac ? check/download ????(???????,? reqwest ???),
@@ -547,12 +642,85 @@ fn run_install(app: &tauri::AppHandle) -> Result<String, String> {
     }
 }
 
+/// macOS 版：curl + mac.sh 后台替换（2026-12-23 起与线上 CI 1.7.73 对齐）。
+/// 完全绕开 reqwest / tauri-plugin-updater 的下载与验签（系统代理下会卡死），
+/// 由 mac.sh 下载 dmg、校验版本、替换 .app、拉起新版；详细日志落
+/// ~/Library/Logs/BangXin/mac-sh.log。正常路径直接 exit(0)，由 mac.sh 负责重启新版。
+#[cfg(target_os = "macos")]
+fn run_install(app: &tauri::AppHandle) -> Result<String, String> {
+    use std::process::Stdio;
+    let cur = app.package_info().version.to_string();
+    let ver = match mac_latest_ver() {
+        Ok(v) => v,
+        Err(msg) => {
+            st_set(|s| {
+                s.stage = "failed".to_string();
+                s.err = msg.clone();
+            });
+            emit_stage(app, "failed", 0, 0, &msg);
+            mac_log(&format!("[upd] {msg}"));
+            return Err(msg);
+        }
+    };
+    if !ver_ge(&ver, &cur) {
+        st_set(|s| {
+            s.stage = "idle".to_string();
+            s.ver.clear();
+        });
+        mac_log("[upd] 复查已无新版，本轮结束");
+        return Ok("no-update".to_string());
+    }
+    mac_log(&format!("[upd] 切换 curl + mac.sh 后台升级 v{ver}（当前 v{cur}）"));
+    st_set(|s| {
+        s.stage = "installing".to_string();
+        s.ver = ver.clone();
+        s.cur = cur.clone();
+        s.got = 0;
+        s.total = 0;
+        s.err.clear();
+    });
+    emit_stage(app, "installing", 0, 0, "");
+
+    let server = crate::server_config::get().server.trim_end_matches('/').to_string();
+    let sh_url = format!("{server}/app/mac.sh");
+    let script = format!(
+        "nohup bash -c \"curl -fsSL --noproxy '*' --max-time 600 '{sh_url}' \
+         | X8_SERVER='{server}' bash\" >/dev/null 2>&1 &"
+    );
+    let spawned = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(_) => {
+            mac_log(&format!("[upd] 已触发后台升级：{script}"));
+            // 让旧进程立刻退出，避免 mac.sh 等待旧进程退出，也避免替换时文件占用
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::process::exit(0);
+        }
+        Err(e) => {
+            let msg = format!("启动后台升级失败: {e}");
+            st_set(|s| {
+                s.stage = "failed".to_string();
+                s.err = msg.clone();
+            });
+            emit_stage(app, "failed", 0, 0, &msg);
+            mac_log(&format!("[upd] {msg}"));
+            Err(msg)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ??:macOS ??? open ?? .app,?? exec ????? LaunchServices ???
 // (dock ??????Bundle identifier ????);Linux ????? `setsid` ??
 // APPIMAGE(??? exe)??,???????????
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 fn restart_app() {
     use std::process::Stdio;
     // /Applications/BangXin.app/Contents/MacOS/BangXin ? ?????? .app ?
@@ -621,6 +789,9 @@ fn restart_app() {}
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tauri::command]
 pub fn mac_self_update(app: tauri::AppHandle) -> Result<String, String> {
+    if crate::server_config::is_stage() {
+        return Err("预发（stage）客户端不参与自动升级".to_string());
+    }
     #[cfg(target_os = "linux")]
     if std::env::var_os("APPIMAGE").is_none() {
         return Ok("not-appimage".to_string());

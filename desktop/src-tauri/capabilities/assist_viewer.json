@@ -1,0 +1,16 @@
+{
+  "identifier": "assist-viewer-close",
+  "description": "仅允许远程协助 viewer 页面关闭无边框全屏窗口并回收 TailRemote（单一最小权限，不继承 remote.json 全量命令）",
+  "windows": [
+    "assist-viewer"
+  ],
+  "remote": {
+    "urls": [
+      "http://*/*",
+      "https://*/*"
+    ]
+  },
+  "permissions": [
+    "allow-assist-viewer-close"
+  ]
+}

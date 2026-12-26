@@ -100,6 +100,10 @@ pub(crate) fn pick_files(want_img: bool) -> Result<Vec<(String, u64)>, String> {
 // ----------------------------------------------------------------------------
 // 起因：Win 走 PowerShell SaveFileDialog，mac 此前在 /saveas 直接回 saveas_unsupported →
 // 前端回落「保存到下载目录」，用户反馈「mac 另存没有跳出目录让用户选」。
+// 这里复用 NSOpenPanel 同一套 objc2 进程内调用（不碰 shell / osascript，满足 CI GATE1
+// 「客户端不得编排外部命令」红线）。
+//
+
 // 复用 NSOpenPanel 同一套 objc2 进程内调用（不碰 shell / osascript，满足 CI GATE1
 // 「客户端不得编排外部命令」红线）。
 // 返回：Some(用户选的绝对路径)；用户取消 = None。
@@ -114,6 +118,12 @@ pub(crate) fn pick_save_path(suggest_name: &str, _ext: &str, init_dir: &str) -> 
     panel.setTitle(Some(&NSString::from_str("邦信 - 另存为")));
     panel.setCanCreateDirectories(true);
     panel.setCanSelectHiddenExtension(true);
+
+    // 建议文件名（含扩展名）
+    panel.setNameFieldStringValue(&NSString::from_str(suggest_name));
+
+    // 初始目录：用户指定的保存目录；不存在则用 NSSavePanel 默认
+
     panel.setNameFieldStringValue(&NSString::from_str(suggest_name));
 
     if !init_dir.is_empty() && std::path::Path::new(init_dir).is_dir() {
@@ -128,5 +138,11 @@ pub(crate) fn pick_save_path(suggest_name: &str, _ext: &str, init_dir: &str) -> 
     let url = panel.URL()?;
     let p = url.path()?;
     let path = p.to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+
     if path.is_empty() { None } else { Some(path) }
 }

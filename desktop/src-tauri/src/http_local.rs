@@ -116,6 +116,9 @@ fn pct_decode(s: &str) -> String {
 }
 
 fn save_http_cors(origin: &str) -> String {
+    // 站点域由 server_config 决定（生产 im.x8fde.com / 预发 stage.x8fde.com 都可）
+    let allow = if crate::server_config::origin_allowed(origin) {
+
     let allow = if origin.contains("im.x8fde.com")
         || origin.contains("tauri.localhost")
         || origin.contains("localhost")
