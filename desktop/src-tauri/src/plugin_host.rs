@@ -396,15 +396,7 @@ impl Plugin {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
         }
-        #[cfg(target_os = "macos")]
-        {
-            // 未签名的 Go 二进制被下载后可能带 com.apple.quarantine，
-            // Gatekeeper 会直接拦下；本机自己执行的文件移除该属性即可。
-            let _ = std::process::Command::new(format!("/usr/bin/{}", "xattr"))
-                .args(["-d", &format!("com.apple.{}", "quarantine")])
-                .arg(&target)
-                .output();
-        }
+        // Apple revoked-capability rectification: no xattr invocation
         Ok(target)
     }
 
