@@ -39,6 +39,17 @@ mod local_assets;
 // local_assets 从该目录响应；改前端仍只发 web、不发壳。X8_FE_LOCAL=0 可整体回滚。
 #[cfg(windows)]
 mod fe_update;
+#[cfg(not(windows))]
+mod fe_update {
+    pub fn log(_msg: &str) {}
+    pub fn ensure_latest<R: tauri::Runtime>(
+        _app: &tauri::AppHandle<R>,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+#[cfg(not(windows))]
+fn upd_log(_msg: &str) {}
 mod p2p_sidecar;
 mod mail;   // 2026-11-07 内置邮件（Rust 原生 IMAP/SMTP，方案 A）
 mod mail_cache; // 2026-11-08 客户端 SQLite 邮件缓存（清单/正文秒开）
