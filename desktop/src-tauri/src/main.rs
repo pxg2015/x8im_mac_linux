@@ -2238,7 +2238,7 @@ fn linux_self_update(app: tauri::AppHandle) -> Result<String, String> {
         let _ = app;
         std::thread::spawn(|| {
             if let Err(e) = linux_self_update_blocking() {
-                crate::mac_updater::linux_report("failed", &e);
+                eprintln!("[linux_self_update] failed: {}", e);
             }
         });
         Ok("accepted".to_string())
