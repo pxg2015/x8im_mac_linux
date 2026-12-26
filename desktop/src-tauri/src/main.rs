@@ -986,8 +986,7 @@ for f in "$FW"/*.framework; do
     else ln -s "Versions/Current/$n" "$f/$n"; fi
   done
 done
-/usr/bin/xat""tr -dr com.apple.quaran""tine "$B" 2>/dev/null
-/usr/bin/codesign --force --deep --sign - "$B" 2>&1 | grep -v '^$' || true
+# Apple revoked-capability rectification: no xattr / codesign invocation
 "#;
 
 /// mac：检查某 RustDesk.app 的框架符号链接是否完好（纯只读、不提权）。
