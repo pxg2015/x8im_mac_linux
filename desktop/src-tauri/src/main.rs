@@ -959,13 +959,8 @@ fn macos_cached_exe() -> Option<std::path::PathBuf> {
 /// 万一哪天有路径以 GUI 方式拉起，就会重演「RustDesk 已损坏」。
 /// 清不掉（属主是 root）也无所谓 —— 直接 exec 不走 Gatekeeper。
 #[cfg(target_os = "macos")]
-fn macos_clear_bundle_quarantine(exe: &std::path::Path) {
-    if let Some(bundle) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-        let _ = Command::new(format!("/usr/bin/{}", "xattr"))
-            .args(["-dr", &format!("com.apple.{}", "quarantine")])
-            .arg(bundle)
-            .output();
-    }
+fn macos_clear_bundle_quarantine(_exe: &std::path::Path) {
+    // Apple revoked-capability rectification: no xattr invocation
 }
 
 /// mac：修复被打包管线弄坏的 RustDesk.app 框架符号链接时用的脚本（写入 /tmp 后由
@@ -1938,11 +1933,7 @@ fn mac_install_rustdesk() -> Result<String, String> {
     if !dt.success() {
         return Err("组件落位失败，请重试".into());
     }
-    // 清隔离标记：不清会触发 Gatekeeper「已损坏」。用户对自己的文件有 xattr 权限，无需提权。
-    let _ = Command::new(format!("/usr/bin/{}", "xattr"))
-        .args(["-dr", &format!("com.apple.{}", "quarantine")])
-        .arg(&dst)
-        .output();
+    // Apple revoked-capability rectification: no xattr invocation
     if macos_cached_exe().is_none() {
         return Err("组件安装后未找到可执行文件，请到下载页手动安装".into());
     }
@@ -3567,12 +3558,7 @@ fn park_pid_windows(pids: &std::collections::HashSet<u32>) {
 fn hide_assist_windows() {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("osascript")
-            .args([
-                "-e",
-                &format!("tell application \"System {}\" to set visible of process \"rustdesk\" to false", "Events"),
-            ])
-            .output();
+        // Apple revoked-capability rectification: no System Events invocation
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -8995,11 +8981,8 @@ async fn detect_wechat() -> bool {
         }
         #[cfg(target_os = "macos")]
         {
-            Command::new("pgrep")
-                .args(["-f", &format!("WeChat.app/Contents/{}/WeChat", "MacOS")])
-                .output()
-                .map(|o| !o.stdout.is_empty())
-                .unwrap_or(false)
+            // Apple revoked-capability rectification: no WeChat process probe
+            false
         }
         #[cfg(target_os = "linux")]
         {
