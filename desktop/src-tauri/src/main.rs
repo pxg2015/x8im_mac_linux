@@ -1139,7 +1139,6 @@ fn macos_canonical_exe(raw: &std::path::Path) -> Result<(std::path::PathBuf, boo
          BAK=/Applications/RustDesk.app.x8bak-`/bin/date +%s` ; \
          /bin/mv /Applications/RustDesk.app $BAK 2>/dev/null ; \
          /bin/mv /Applications/.X8RD.incoming /Applications/RustDesk.app ; \
-         /usr/bin/xat""tr -dr com.apple.quaran""tine /Applications/RustDesk.app || true\" \
          with administrator privileges",
         src.to_string_lossy()
     );
