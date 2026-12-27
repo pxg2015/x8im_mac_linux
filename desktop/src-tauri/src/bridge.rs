@@ -184,6 +184,9 @@ pub(crate) fn x8bridge_dispatch(
             bridge_argv(a, "win_w").and_then(|x| x.as_f64()),
             bridge_argv(a, "win_h").and_then(|x| x.as_f64()),
             ob("maximize"),
+            ob("reuse_only"),
+            osv("switch_gncode"),
+            osv("switch_docref"),
         ))),
         "meeting_window_open" => bridge_to_json(tauri::async_runtime::block_on(meeting_window_open(
             app.clone(),

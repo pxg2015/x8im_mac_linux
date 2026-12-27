@@ -3379,9 +3379,18 @@ fn assist_viewer_client_origin(w: &tauri::WebviewWindow) -> Option<(f64, f64)> {
     Some((pt.x as f64, pt.y as f64))
 }
 
+// 2026-12-27 老8「Mac/Linux 远程向 Windows 靠齐」：补齐 viewer 鼠标坐标补偿。
+// Mac/Linux 无 Win32 ClientToScreen，用 Tauri 跨平台几何差估算客户区原点（物理像素）：
+// 最大化窗口仅顶部标题栏，故 oy ≈ outer.y + (outer.h - inner.h)，ox ≈ outer.x + (outer.w - inner.w)/2。
+// 若某发行版/合成器返回相同尺寸，补偿为 0，等同旧行为（不退化）。
 #[cfg(not(target_os = "windows"))]
-fn assist_viewer_client_origin(_w: &tauri::WebviewWindow) -> Option<(f64, f64)> {
-    None
+fn assist_viewer_client_origin(w: &tauri::WebviewWindow) -> Option<(f64, f64)> {
+    let pos = w.outer_position().ok()?;
+    let outer = w.outer_size().ok()?;
+    let inner = w.inner_size().ok()?;
+    let dx = outer.width.saturating_sub(inner.width) as i32 / 2;
+    let dy = outer.height.saturating_sub(inner.height) as i32;
+    Some((pos.x as f64 + dx as f64, pos.y as f64 + dy as f64))
 }
 
 /// 🔴 2026-12-25 真机实测：TailRemote 会把远端光标像素坐标当本机屏幕坐标回写，
@@ -5631,7 +5640,7 @@ fn x8_loading_js(title: &str) -> String {
     if (done) return false;
     if (hasReal()) {
       if (mo) mo.disconnect();
-      setTimeout(hide, 250);
+      setTimeout(hide, 80);
       return true;
     }
     return false;
@@ -5728,6 +5737,29 @@ fn x8_fit_doc_window(win: &tauri::WebviewWindow, dw: f64, dh: f64) {
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
     }
     let _ = win.show();
+}
+
+/// 2026-12-27 邦信「连续关闭再点下一个任务」提速：最后一个可见功能窗被用户点 ✕ 时
+/// 不销毁 WebView2，只 hide 到后台（保留进程、HTTP 缓存与已恢复的 X8 会话）；
+/// 下次点任务在 SPA 内 __x8_direct 直接切功能，免冷启动与整页重载。
+/// 切账套/切企业 close_all 与 X8 登出 /__x8_close__ 均走 close() 直接销毁，不落入本缓存。
+static X8_FN_WINDOW_META: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, i64)>>,
+> = std::sync::OnceLock::new();
+
+fn x8_fn_meta() -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, i64)>> {
+    X8_FN_WINDOW_META.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn x8_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn x8_fn_ztid_of(key: Option<&str>) -> String {
+    key.unwrap_or("").split(':').next().unwrap_or("").trim().to_string()
 }
 
 /// 2026-12-26 老8定：X8 按功能分窗，每个功能只能有一个窗口，不同功能可有不同窗口。
@@ -5827,6 +5859,27 @@ async fn x8_native_window(
     let w = builder
         .build()
         .map_err(|e| format!("新建 X8 窗口失败: {e}"))?;
+    if is_fn_win {
+        if let Ok(mut m) = x8_fn_meta().lock() {
+            m.insert(label.clone(), (x8_fn_ztid_of(key), x8_now_ms()));
+        }
+        let hide_app = app.clone();
+        let hide_label = label.clone();
+        w.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let others = hide_app.webview_windows().iter().any(|(l, other)| {
+                    l.starts_with("x8-fn-") && l != &hide_label && other.is_visible().unwrap_or(false)
+                });
+                if others {
+                    return; // 还有别的功能窗可见，正常销毁本窗
+                }
+                api.prevent_close();
+                if let Some(win) = hide_app.get_webview_window(&hide_label) {
+                    let _ = win.hide();
+                }
+            }
+        });
+    }
     if maximize.unwrap_or(false) {
         let _ = w.maximize();
     } else {
@@ -5853,8 +5906,12 @@ async fn x8_open(
     win_w: Option<f64>,
     win_h: Option<f64>,
     maximize: Option<bool>,
+    reuse_only: Option<bool>,
+    switch_gncode: Option<String>,
+    switch_docref: Option<String>,
 ) -> Result<(), String> {
     if close_all.unwrap_or(false) {
+        if let Ok(mut m) = x8_fn_meta().lock() { m.clear(); }
         for (label, win) in app.webview_windows() {
             if label == "x8-erp" || label.starts_with("x8-fn-") {
                 let _ = win.close();
@@ -5864,6 +5921,52 @@ async fn x8_open(
     }
     let fn_label = win_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
         .map(|k| format!("x8-fn-{}", x8_window_key(k)));
+    // 复用后台隐藏的同账套功能窗：SPA 内直接切功能，免新建 WebView2 + 整页重载 + 重复换票。
+    // gncode/doc_ref 来自 /x8/dy?r=open 已通过授权校验的响应；只接受白名单字符防 JS 注入。
+    if reuse_only.unwrap_or(false) {
+        let gn = switch_gncode.unwrap_or_default();
+        let gn = gn.trim();
+        if !(1..=32).contains(&gn.len()) || !gn.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("X8 无空闲复用窗".into());
+        }
+        let dr = switch_docref.unwrap_or_default();
+        let dr = dr.trim();
+        if dr.len() > 64 || !dr.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-')) {
+            return Err("X8 无空闲复用窗".into());
+        }
+        let new_ztid = x8_fn_ztid_of(win_key.as_deref());
+        let now = x8_now_ms();
+        let cand = {
+            let meta = x8_fn_meta().lock().ok();
+            app.webview_windows().into_iter().find(|(l, w)| {
+                if !l.starts_with("x8-fn-") || w.is_visible().unwrap_or(true) { return false; }
+                match meta.as_ref().and_then(|m| m.get(l)) {
+                    Some((z, at)) => (z.is_empty() || z == &new_ztid) && now - *at < 30 * 60 * 1000,
+                    None => false,
+                }
+            })
+        };
+        if let Some((label, win)) = cand {
+            let args = serde_json::json!({ "gncode": gn, "docRef": dr });
+            let js = format!(
+                "(function(){{ if(window.__x8_direct) window.__x8_direct({}); }})();",
+                serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string())
+            );
+            win.eval(&js).map_err(|e| format!("X8 复用窗切换失败：{e}"))?;
+            if let Some(t) = title { let _ = win.set_title(&x8_win_title(Some(t))); }
+            if maximize.unwrap_or(false) {
+                let _ = win.maximize();
+            } else if doc_only.unwrap_or(false) && win.is_maximized().unwrap_or(false) {
+                let _ = x8_fit_doc_window(&win, 1000.0, 700.0);
+            }
+            if let Ok(mut m) = x8_fn_meta().lock() {
+                if let Some(v) = m.get_mut(&label) { v.1 = now; }
+            }
+            x8_bring_to_front(&win, false);
+            return Ok(());
+        }
+        return Err("X8 无空闲复用窗".into());
+    }
     if focus_only.unwrap_or(false) {
         return match fn_label.as_deref().unwrap_or("x8-erp") {
             "x8-erp" => match app.get_webview_window("x8-erp") {
@@ -9107,13 +9210,14 @@ fn window_shake(app: tauri::AppHandle) -> Result<(), String> {
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
-    #[cfg(target_os = "macos")]
+    // 2026-12-27 老8「Mac/Linux 抖动向 Windows 靠齐」：Linux 补齐原生位移抖动 + 置顶 4s。
+    // 全部 set_position / set_always_on_top 经 run_on_main_thread 派发（AppKit/GTK 均要求主线程），
+    // 动画循环在后台线程按 50ms 步进，不阻塞主线程 UI；Wayland 下若合成器忽略位移，
+    // set_always_on_top / request_user_attention 与前端 CSS 整窗强抖仍照常生效。
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::sync::atomic::Ordering;
         use tauri::{PhysicalPosition, Position};
-        // AppKit 调用必须在主线程（见 fde_float_show_nokey 注释）：
-        // 所有 set_position / set_always_on_top 经 run_on_main_thread 派发，
-        // 动画循环在后台线程按 50ms 步进，不阻塞主线程 UI。
         let (tx, rx) = std::sync::mpsc::channel();
         let (app0, w0) = (app.clone(), w.clone());
         let seq = SHAKE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -9169,10 +9273,6 @@ fn window_shake(app: tauri::AppHandle) -> Result<(), String> {
                 app4.run_on_main_thread(move || { let _ = w4.set_always_on_top(false); });
             }
         });
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = w.request_user_attention(Some(UserAttentionType::Critical));
     }
     #[cfg(target_os = "windows")]
     {
