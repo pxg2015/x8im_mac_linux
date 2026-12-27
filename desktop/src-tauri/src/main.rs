@@ -11889,9 +11889,13 @@ fn build_tag_num(s: &str) -> u64 {
     d.parse::<u64>().unwrap_or(0)
 }
 
-/// 尝鲜模式自动转正（2026-12-24）：预览版是从「尝鲜模式」开关进入的（preview.on），
-/// 启动时对比正式版与预览版 buildTag；正式版已追上/更新（prod >= stage）即说明
-/// 这次尝鲜内容已经正式发布 → 清掉标记并自动重启回正式版（手动 --env stage 开发调试不触发）。
+/// 尝鲜模式自动转正（2026-12-24，2026-12-27 修正）：
+/// 旧规则 prod >= stage 就清标记并立刻重启回正式版。2026-12-27 生产单独发版后
+/// prod buildTag(1227-1321) > stage(1227-1313)，导致用户每次手动切进预览版，
+/// 启动 3 秒后就被强制踢回正式版（表现为「预览版切换几次都不成功」）。
+/// 新规则：手动开关优先，绝不自动重启打断当前会话；仅当 prod 与 stage buildTag
+/// 完全一致（尝鲜内容已原样转正）才静默清标记，下次启动时自然回正式版。
+/// 手动 --env stage 开发调试不触发。
 fn preview_graduate_check() {
     if !server_config::is_stage()
         || !server_config::preview_flag_on()
@@ -11899,7 +11903,7 @@ fn preview_graduate_check() {
     {
         return;
     }
-    // 等界面与网络都就绪再判，避免启动瞬间网络栈未就绪误判（拉不到就保持预览版，下次再查）
+    // 等界面与网络都就绪再判，避免启动瞬间网络栈未就绪误判
     std::thread::sleep(std::time::Duration::from_secs(3));
     let fetch_tag = |url: &str| -> Option<String> {
         let c = reqwest::blocking::Client::builder()
@@ -11921,16 +11925,11 @@ fn preview_graduate_check() {
         None => return,
     };
     let (p, s) = (build_tag_num(&prod_tag), build_tag_num(&stage_tag));
-    if s == 0 || p < s {
-        return; // 预览版仍是更新的 → 继续尝鲜
+    if s == 0 || p != s {
+        return; // 版本尚未一致（预览更新或生产单独发版）→ 保持用户选择的预览版
     }
     let _ = server_config::set_preview_flag(false);
-    handoff_auth_before_switch();
-    if spawn_self_with_env(Some("prod")).is_ok() {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        wx_sidecar::stop_all_fast();
-        std::process::exit(0);
-    }
+    crate::fe_update::log("[preview] 正式版已追平预览版，已清除尝鲜标记（本次会话不打断，下次启动回正式版）");
 }
 
 /// 分诊探针：`im.x8fde.com:443` 至少能建 TCP 连接。
