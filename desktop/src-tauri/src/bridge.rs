@@ -179,6 +179,11 @@ pub(crate) fn x8bridge_dispatch(
             ob("focus_only"),
             osv("win_key"),
             osv("title"),
+            ob("close_all"),
+            ob("doc_only"),
+            bridge_argv(a, "win_w").and_then(|x| x.as_f64()),
+            bridge_argv(a, "win_h").and_then(|x| x.as_f64()),
+            ob("maximize"),
         ))),
         "meeting_window_open" => bridge_to_json(tauri::async_runtime::block_on(meeting_window_open(
             app.clone(),
@@ -218,7 +223,6 @@ pub(crate) fn x8bridge_dispatch(
             Ok(json!(null))
         }
         "linux_self_update" => bridge_to_json(linux_self_update(app.clone())),
-        "window_shake" => window_shake(app.clone()).map(|_| json!(null)),
         "screen_clip_grab" => bridge_to_json(tauri::async_runtime::block_on(screen_clip_grab(
             ou64("timeoutMs").or_else(|| ou64("timeout_ms")),
         ))),
@@ -334,6 +338,8 @@ pub(crate) fn x8bridge_dispatch(
             fde_float_hide(app.clone());
             Ok(json!(null))
         }
+        // 抖动提醒：主窗原生 Win32 位移抖动 + 任务栏闪烁（触发即返，不阻塞 HTTP 桥）
+        "window_shake" => window_shake(app.clone()).map(|_| json!(null)),
         "upd_float_show" => bridge_to_json(upd_float_show(
             app.clone(),
             osv("stage"),
