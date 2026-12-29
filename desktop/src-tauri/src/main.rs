@@ -5516,33 +5516,92 @@ async fn link_preview_window(app: tauri::AppHandle, url: String) -> Result<(), S
         .map_err(|e| format!("新建窗口失败: {e}"))
 }
 
-/// 邦信 × X8 统一入口（冻结契约 v2 阶段 4）：探活与打开。
-/// 3~5s 内区分「不在同一网内」与「实例离线/服务异常」，不暴露任何内网细节到 URL/日志。
+/// 邦信 × X8 统一入口（冻结区 2026-12-29）：探活与精确诊断。
+/// 3~5s 内按底层原因分类返回 reason_code / reason，绝不把所有失败一律扣成「不在同一内网」；
+/// 与 goapi/x8bridge/validate.go 的 ExplainProbe 口径一致。
+/// 返回值恒为 Ok(JSON)，调用方按 online/reason_code 判定；不写日志、不落盘内网地址。
 #[tauri::command]
 async fn x8_probe(base_url: String) -> Result<serde_json::Value, String> {
+    use std::error::Error as _;
     let base = base_url.trim().trim_end_matches('/').to_string();
     if !(base.starts_with("https://") || base.starts_with("http://")) {
-        return Err("无效的 X8 地址".into());
+        return Ok(serde_json::json!({
+            "ok": false, "online": false, "status": 0,
+            "reason_code": "invalid_url",
+            "reason": "X8 地址格式无效：仅支持 http(s)://主机[:端口]",
+            "detail": ""
+        }));
     }
-    let code = tokio::task::spawn_blocking(move || -> Result<u16, String> {
-        let cli = reqwest::blocking::Client::builder()
+    let out = tokio::task::spawn_blocking(move || -> serde_json::Value {
+        let cli = match reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(3))
             .timeout(std::time::Duration::from_secs(4))
             .build()
-            .map_err(|e| format!("客户端初始化失败: {e}"))?;
-        let r = cli
-            .get(&base)
-            .send()
-            .map_err(|e| format!("连不上，不在同一网内，请确认已接入 X8 所在网络或 VPN（{e}）"))?;
-        Ok(r.status().as_u16())
+        {
+            Ok(c) => c,
+            Err(e) => return serde_json::json!({
+                "ok": false, "online": false, "status": 0,
+                "reason_code": "network", "reason": "客户端初始化失败", "detail": e.to_string()
+            }),
+        };
+        match cli.get(&base).send() {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let inst = r.headers().get("x-x8-instance")
+                    .and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                if status >= 500 {
+                    return serde_json::json!({
+                        "ok": false, "online": false, "status": status,
+                        "reason_code": "http_5xx",
+                        "reason": format!("{} 返回 HTTP {}：X8 服务存在但异常，请联系管理员", base, status),
+                        "instance_header": inst, "detail": ""
+                    });
+                }
+                serde_json::json!({
+                    "ok": true, "online": true, "status": status,
+                    "reason_code": "", "reason": "",
+                    "instance_header": inst, "detail": ""
+                })
+            }
+            Err(e) => {
+                let mut chain = e.to_string();
+                let mut cur = e.source();
+                while let Some(s) = cur {
+                    chain.push(' ');
+                    chain.push_str(&s.to_string());
+                    cur = s.source();
+                }
+                let low = chain.to_lowercase();
+                let code = if low.contains("connection refused") || low.contains("actively refused")
+                    || low.contains("cannot connect") || low.contains("10061") {
+                    "connection_refused"
+                } else if low.contains("timed out") || low.contains("timeout") {
+                    "timeout"
+                } else if low.contains("dns") || low.contains("lookup")
+                    || low.contains("name or service not known") {
+                    "dns"
+                } else if low.contains("tls") || low.contains("certificate") {
+                    "tls"
+                } else {
+                    "network"
+                };
+                let reason = match code {
+                    "connection_refused" => format!("地址可路由，但 {} 没有 X8 服务（连接被拒绝）：请核对企业配置的 X8 服务器地址与端口，或检查 X8 是否已启动", base),
+                    "timeout" => format!("连接 {} 超时：可能不在同一网络或防火墙拦截，请确认接入公司网络/VPN", base),
+                    "dns" => format!("无法解析主机名 {}：请核对地址拼写或 DNS", base),
+                    "tls" => format!("访问 {} 的 HTTPS 证书异常：请检查 X8 证书配置", base),
+                    _ => format!("访问 {} 失败：请核对地址与网络后重试", base),
+                };
+                serde_json::json!({
+                    "ok": false, "online": false, "status": 0,
+                    "reason_code": code, "reason": reason, "detail": chain
+                })
+            }
+        }
     })
     .await
     .map_err(|e| format!("探活任务失败: {e}"))?;
-    match code {
-        Ok(c) if c < 500 => Ok(serde_json::json!({"ok": true, "online": true, "status": c})),
-        Ok(c) => Err(format!("实例在线但服务异常（HTTP {c}）")),
-        Err(e) => Err(e),
-    }
+    Ok(out)
 }
 
 /// X8 页面右上角「退出」在浏览器里是清会话显示登录页；在邦信原生全屏窗里改为直接关窗，
