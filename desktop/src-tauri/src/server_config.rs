@@ -1,12 +1,16 @@
 //! 服务端域名配置（商业化私有化部署）。
 //!
-//! 读取优先级（高 → 低）：
-//!   1. 环境变量 `X8_SERVER`（直接给站点根地址，调试/运维）
-//!   2. 环境变量 `X8_SERVER_JSON` 指定的配置文件路径
-//!   3. 可执行文件同目录 `server.json`（安装器从安装包同目录复制；下载时随包提供）
-//!   4. 可执行文件上级目录 / AppImage 同目录 / 当前目录 `server.json`
-//!   5. `/etc/x8im/server.json`（Linux 一键安装写入）与用户数据目录 `app_local_data_dir()/server.json`
-//!   6. 内置默认 `https://im.x8fde.com`
+//! 读取优先级（高 → 低，2026-12-30 P0-1 收紧：移除「exe 上级目录 / 当前目录」两处
+//! 低权限可写的 `server.json` 候选，防止在下载目录或安装父目录投毒改写热更源）：
+//!   1. 预发模式固定 `https://stage.x8fde.com`（忽略一切配置文件）
+//!   2. 环境变量 `X8_SERVER`（直接给站点根地址，调试/运维）
+//!   3. 环境变量 `X8_SERVER_JSON` 指定的配置文件路径
+//!   4. 可执行文件同目录 `server.json`（安装器从安装包同目录复制；下载时随包提供）
+//!   5. AppImage 同目录 `server.json`
+//!   6. `/etc/x8im/server.json`（Linux 一键安装写入）与用户数据目录 `app_local_data_dir()/server.json`
+//!   7. 内置默认 `https://im.x8fde.com`
+//! 且所有地址仅接受 HTTPS（或本机环回），叠加 fe_update.rs 的 minisign 验签，
+//! 即便配置文件被改写也无法下发未签名前端。
 //!
 //! server.json 示例：
 //! ```json
@@ -347,9 +351,6 @@ fn load_config(user_dir: Option<&Path>) -> ServerConfig {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("server.json"));
-            if let Some(parent) = dir.parent() {
-                candidates.push(parent.join("server.json"));
-            }
         }
     }
     if let Ok(appimage) = std::env::var("APPIMAGE") {
@@ -357,9 +358,8 @@ fn load_config(user_dir: Option<&Path>) -> ServerConfig {
             candidates.push(dir.join("server.json"));
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("server.json"));
-    }
+    // 2026-12-30 P0-1：不再读「当前目录 server.json」——进程工作目录常是下载目录/桌面，
+    // 属于低权限可写位置，不应具备改写服务端点的权力。
     #[cfg(unix)]
     candidates.push(PathBuf::from("/etc/x8im/server.json"));
     if let Some(ud) = user_dir {

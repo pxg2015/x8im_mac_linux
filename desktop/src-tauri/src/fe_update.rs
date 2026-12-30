@@ -7,12 +7,15 @@
 //   1. GET {base}/version.json  取 ver
 //   2. 与 fe/active.txt 相同 → 无事可做
 //   3. fe/<ver>/index.html 已存在 → 只切换 active 指针
-//   4. 否则下载 {base}/fe-<ver>.tar.gz（服务器由 deploy 脚本生成）
-//   5. 解压到 fe/.tmp-<ver>/ → 校验 index.html → 原子 rename 为 fe/<ver>/ → 切换 active.txt
+//   4. 否则下载 {base}/fe-<key>.tar.gz 与同名 .sig（服务器由 deploy-web.sh 生成）
+//   5. 🔴 先验签（signing.rs 固定 minisign 公钥 + 绑定版本号）→ 解压到 fe/.tmp-<key>/
+//      → 校验 index.html → 原子 rename 为 fe/<key>/ → 切换 active.txt
 //
+// 安全（2026-12-30 P0-1）：热更包是运行于 WebView、可调用全量 Tauri IPC 的 JS，
+// 无签名 = 任意可写 server.json / 被篡改服务器即可下发任意代码。验签失败一律拒绝切换。
 // 生效时机：下次启动（不强制 reload，避免打断正在使用的用户）。
 // 回滚：X8_FE_LOCAL=0 立即绕过本地目录；删除 fe 目录等同全新机器。
-// 调试：X8_FE_BASE 可指向测试源；X8_FE_NOW=1 启动即检查（不等延迟）。
+// 调试：X8_FE_BASE 仅允许 HTTPS 或环回地址；X8_FE_NOW=1 启动即检查（不等延迟）。
 
 use std::fs;
 use std::io::{Read, Write};
@@ -24,12 +27,17 @@ use tauri::{AppHandle, Manager, Runtime};
 const MAX_PKG: u64 = 120 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 300 * 1024 * 1024;
 const MAX_ENTRIES: usize = 6000;
+const MAX_SIG: usize = 8 * 1024;
 
-fn base() -> String {
-    std::env::var("X8_FE_BASE")
-        .unwrap_or_else(|_| crate::server_config::get().app)
-        .trim_end_matches('/')
-        .to_string()
+/// 热更基址必须是 HTTPS（本地环回调试除外），避免明文 HTTP 被中间人替换整包。
+fn base() -> Result<String, String> {
+    let raw = std::env::var("X8_FE_BASE").unwrap_or_else(|_| crate::server_config::get().app);
+    let s = raw.trim().trim_end_matches('/').to_string();
+    let loopback = s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost");
+    if !(s.starts_with("https://") || loopback) {
+        return Err("热更源必须是 HTTPS（仅允许本机环回明文调试）".into());
+    }
+    Ok(s)
 }
 
 static LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -97,9 +105,16 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>) {
         if !immediate {
             std::thread::sleep(Duration::from_secs(12));
         }
+        let base = match base() {
+            Ok(b) => b,
+            Err(e) => {
+                log(&format!("[x8][fe-update] 跳过：{e}"));
+                return;
+            }
+        };
         log(&format!(
             "[x8][fe-update] 开始检查 base={} data={:?}",
-            base(),
+            base,
             app.path().app_local_data_dir().ok()
         ));
         // 🔴 2026-12-18 修复「刷新多次仍不换版」：原实现只在启动后检查一次，
@@ -132,12 +147,13 @@ fn fe_root<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 
 fn check_once<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> {
     let root = fe_root(app).ok_or("取不到本地数据目录")?;
+    let base = base()?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let url = format!("{}/version.json?_={}", base(), now_ms());
+    let url = format!("{}/version.json?_={}", base, now_ms());
     let txt = client
         .get(&url)
         .send()
@@ -185,8 +201,13 @@ fn check_once<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> 
     }
 
     let pkg = root.join(format!("fe-{key}.tar.gz"));
-    let url = format!("{}/fe-{key}.tar.gz", base());
+    let url = format!("{}/fe-{key}.tar.gz", base);
     download(&client, &url, &pkg)?;
+    // P0-1：先验签再解压/切 active；失败立刻删掉落盘包，绝不让未签名内容生效。
+    if let Err(e) = verify_pkg(&client, &format!("{url}.sig"), &pkg, &key) {
+        let _ = fs::remove_file(&pkg);
+        return Err(e);
+    }
     let tmp = root.join(format!(".tmp-{key}"));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("建临时目录失败 {e}"))?;
@@ -239,6 +260,28 @@ fn download(client: &reqwest::blocking::Client, url: &str, dest: &Path) -> Resul
         return Err("资源包为空".into());
     }
     Ok(())
+}
+
+/// 下载同名 .sig 并用内置固定公钥验签 + 校验绑定的版本号。
+fn verify_pkg(
+    client: &reqwest::blocking::Client,
+    sig_url: &str,
+    pkg: &Path,
+    key: &str,
+) -> Result<(), String> {
+    let sig = client
+        .get(sig_url)
+        .send()
+        .map_err(|e| format!("签名请求失败 {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("签名状态异常 {e}"))?
+        .text()
+        .map_err(|e| format!("签名读取失败 {e}"))?;
+    if sig.len() > MAX_SIG {
+        return Err("签名文本超限".into());
+    }
+    let bytes = fs::read(pkg).map_err(|e| format!("读包失败 {e}"))?;
+    crate::signing::verify_bound(&bytes, &sig, &format!("fe-{key}"))
 }
 
 fn extract(pkg: &Path, dest: &Path) -> Result<(), String> {
