@@ -5534,8 +5534,12 @@ async fn x8_probe(base_url: String) -> Result<serde_json::Value, String> {
     }
     let out = tokio::task::spawn_blocking(move || -> serde_json::Value {
         let cli = match reqwest::blocking::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .timeout(std::time::Duration::from_secs(4))
+            // 2026-12-31 老8报「在家/外网连不上」：reqwest 0.13 默认启用 system-proxy（读 Windows 注册表
+            // 系统代理），家里开着 VPN/代理工具残留的系统代理会把直连探测全部接管 → 内网、外网双双
+            // 误判超时。探活必须测「本机到 X8 的直连可达性」，禁用一切系统/环境代理。
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(5))
             .build()
         {
             Ok(c) => c,
@@ -5572,7 +5576,12 @@ async fn x8_probe(base_url: String) -> Result<serde_json::Value, String> {
                     cur = s.source();
                 }
                 let low = chain.to_lowercase();
-                let code = if low.contains("connection refused") || low.contains("actively refused")
+                // 本机没有到该地址的路由（不在同一网络/未接 VPN）：与「超时」「被拒」区分开，提示更准确
+                let unreachable = low.contains("unreachable") || low.contains("no route")
+                    || low.contains("10051") || low.contains("10065");
+                let code = if unreachable {
+                    "network"
+                } else if low.contains("connection refused") || low.contains("actively refused")
                     || low.contains("cannot connect") || low.contains("10061") {
                     "connection_refused"
                 } else if low.contains("timed out") || low.contains("timeout") {
@@ -5590,6 +5599,7 @@ async fn x8_probe(base_url: String) -> Result<serde_json::Value, String> {
                     "timeout" => format!("连接 {} 超时：可能不在同一网络或防火墙拦截，请确认接入公司网络/VPN", base),
                     "dns" => format!("无法解析主机名 {}：请核对地址拼写或 DNS", base),
                     "tls" => format!("访问 {} 的 HTTPS 证书异常：请检查 X8 证书配置", base),
+                    _ if unreachable => format!("无法到达 {}：本机当前网络没有到该地址的路由（不在同一网络）；在家/出差请改用外网地址", base),
                     _ => format!("访问 {} 失败：请核对地址与网络后重试", base),
                 };
                 serde_json::json!({
@@ -6364,6 +6374,9 @@ unsafe extern "system" fn tray_hook_proc(
     // NIN_SELECT / NIN_KEYSELECT（v4 的键盘/辅助激活），值 = WM_USER + 0 / + 1
     const NIN_SELECT: u32 = 0x0400;
     const NIN_KEYSELECT: u32 = 0x0401;
+    // 2026-12-31：点系统托盘气泡（win_tray_balloon 保底路径）→ NIN_BALLOONUSERCLICK = WM_USER + 5。
+    // 旧实现只认左键/选中，点气泡完全无响应；补上后同样走 show_main（内含 jump 未读/具体消息）。
+    const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
     if msg == WM_USER_TRAYICON {
         let raw = lparam as u32;
@@ -6373,7 +6386,11 @@ unsafe extern "system" fn tray_hook_proc(
         if lo != WM_MOUSEMOVE {
             nav_write(&format!("tray raw: lo={lo:#06x} hi={hi} wp={wparam:#x}"));
         }
-        let open = lo == WM_LBUTTONUP || lo == WM_LBUTTONDBLCLK || lo == NIN_SELECT || lo == NIN_KEYSELECT;
+        let open = lo == WM_LBUTTONUP
+            || lo == WM_LBUTTONDBLCLK
+            || lo == NIN_SELECT
+            || lo == NIN_KEYSELECT
+            || lo == NIN_BALLOONUSERCLICK;
         if open {
             let app = TRAY_HOOK_APP.lock().ok().and_then(|g| g.clone());
             if let Some(app) = app {
