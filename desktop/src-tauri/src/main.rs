@@ -5831,6 +5831,76 @@ fn x8_fn_ztid_of(key: Option<&str>) -> String {
     key.unwrap_or("").split(':').next().unwrap_or("").trim().to_string()
 }
 
+/// X8 相关独立窗口专用图标（2027-01-01 老8）：X8 总入口 / 功能窗等独立窗口的
+/// 标题栏与任务栏显示「X8」图标，不再沿用邦信的「邦」图标。
+/// 图标由 icons/_gen_x8_icon.py 生成，编译期嵌入 icons/x8.png。
+fn x8_icon_image() -> tauri::image::Image<'static> {
+    static CACHE: std::sync::OnceLock<(u32, u32, Vec<u8>)> = std::sync::OnceLock::new();
+    let (w, h, rgba) = CACHE.get_or_init(|| {
+        let img = image::load_from_memory(include_bytes!("../icons/x8.png"))
+            .expect("内置 x8.png 解析失败")
+            .to_rgba8();
+        (img.width(), img.height(), img.into_raw())
+    });
+    tauri::image::Image::new_owned(rgba.clone(), *w, *h)
+}
+
+/// 给 X8 窗口同时挂上小图标（标题栏）与大图标（任务栏）。
+/// Tauri 的 set_icon 在 Windows 只写 ICON_SMALL；任务栏读 ICON_BIG，必须用 Win32 补一次。
+#[cfg(target_os = "windows")]
+fn apply_x8_window_icon(win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, SendMessageW, ICONINFO, ICON_BIG, ICON_SMALL, WM_SETICON,
+    };
+    let Ok(hwnd) = win.hwnd() else { return };
+    let img = x8_icon_image();
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    if w <= 0 || h <= 0 { return; }
+    let src = img.rgba();
+    unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() { return; }
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        if hbm.is_null() || bits.is_null() { return; }
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        for i in (0..src.len()).step_by(4) {
+            let a = src[i + 3] as u32;
+            dst[i] = (src[i + 2] as u32 * a / 255) as u8;
+            dst[i + 1] = (src[i + 1] as u32 * a / 255) as u8;
+            dst[i + 2] = (src[i] as u32 * a / 255) as u8;
+            dst[i + 3] = a as u8;
+        }
+        let mask = CreateBitmap(w, h, 1, 1, std::ptr::null());
+        let mut ii: ICONINFO = std::mem::zeroed();
+        ii.fIcon = 1;
+        ii.hbmMask = mask;
+        ii.hbmColor = hbm;
+        let hicon = CreateIconIndirect(&ii);
+        let _ = DeleteObject(hbm);
+        if !mask.is_null() { let _ = DeleteObject(mask); }
+        if hicon.is_null() { return; }
+        let h = hwnd.0 as *mut core::ffi::c_void;
+        SendMessageW(h, WM_SETICON, ICON_BIG as usize, hicon as isize);
+        SendMessageW(h, WM_SETICON, ICON_SMALL as usize, hicon as isize);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_x8_window_icon(_win: &tauri::WebviewWindow) {}
+
 /// 2026-12-26 老8定：X8 按功能分窗，每个功能只能有一个窗口，不同功能可有不同窗口。
 /// win_key 为空时回退旧版 x8-erp 单例最大化窗（兼容旧前端/旧调用）。
 /// 同 key 已开窗口只聚焦、绝不导航；不同 key 各自独立 WebView2 data_directory 与短链会话。
@@ -5893,6 +5963,8 @@ async fn x8_native_window(
         .decorations(true)
         .inner_size(dw, dh)
         .min_inner_size(480.0, 360.0)
+        .icon(x8_icon_image())
+        .map_err(|e| format!("X8 窗口图标无效: {e}"))?
         .initialization_script(init_js)
         .on_navigation(move |url| {
             let p = url.path();
@@ -5928,6 +6000,7 @@ async fn x8_native_window(
     let w = builder
         .build()
         .map_err(|e| format!("新建 X8 窗口失败: {e}"))?;
+    apply_x8_window_icon(&w);
     if is_fn_win {
         if let Ok(mut m) = x8_fn_meta().lock() {
             m.insert(label.clone(), (x8_fn_ztid_of(key), x8_now_ms()));
