@@ -187,6 +187,7 @@ pub(crate) fn x8bridge_dispatch(
             ob("reuse_only"),
             osv("switch_gncode"),
             osv("switch_docref"),
+            ob("prewarm"),
         ))),
         "meeting_window_open" => bridge_to_json(tauri::async_runtime::block_on(meeting_window_open(
             app.clone(),
@@ -325,9 +326,11 @@ pub(crate) fn x8bridge_dispatch(
             osv("title"),
             osv("body"),
             ob("inCurrent"),
-            // 2026-12-24 通知卡片：发送人 + 图片 URL（与 Rust 命令签名同步）
+            // 2026-12-24 通知卡片：发送人 + 图片 URL；2026-12-31 发送人真实头像 + 表情图源
             osv("sender"),
             osv("img"),
+            osv("ava"),
+            osv("emojiBase"),
         )),
         "fde_float_show" => bridge_to_json(fde_float_show(
             app.clone(),
@@ -381,6 +384,8 @@ pub(crate) fn x8bridge_dispatch(
                 osv("body"),
                 osv("sender"),
                 osv("img"),
+                osv("ava"),
+                osv("emojiBase"),
             );
             Ok(json!(null))
         }

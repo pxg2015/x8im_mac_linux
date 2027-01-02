@@ -2238,7 +2238,7 @@ fn linux_self_update(app: tauri::AppHandle) -> Result<String, String> {
         let _ = app;
         std::thread::spawn(|| {
             if let Err(e) = linux_self_update_blocking() {
-                eprintln!("[linux_self_update] failed: {}", e);
+                crate::mac_updater::linux_report("failed", &e);
             }
         });
         Ok("accepted".to_string())
@@ -5777,6 +5777,54 @@ fn x8_bring_to_front(win: &tauri::WebviewWindow, maximize: bool) {
     }
 }
 
+/// 2026-12-28 根治 X8 单功能窗底部 32px 纯白空白：
+/// 功能窗 decorations(true) 带约 32px 系统标题栏；建窗 inner_size → x8_fit_doc_window 的
+/// set_size / maximize 过程中，wry 的 WM_SIZE 回调偶发未把 WebView2 子窗（WRY_WEBVIEW）
+/// 同步到最终客户区尺寸，使 WebView2 比客户区矮一个标题栏高度，底部露出窗口白底。
+/// 以 GetClientRect 为唯一真源校正该子窗并补发 WM_SIZE，让 wry controller.SetBounds 同步；
+/// 尺寸已一致时零操作，故可安全挂创建与 Resized（不会递归触发 Resized）。
+#[cfg(target_os = "windows")]
+fn x8_sync_webview_bounds(win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetClientRect, GetWindowRect, SendMessageW, SetWindowPos, SIZE_RESTORED,
+        SWP_NOACTIVATE, SWP_NOZORDER, WM_SIZE,
+    };
+    let Ok(hwnd) = win.hwnd() else { return; };
+    let parent = hwnd.0;
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(parent, &mut cr) } == 0 { return; }
+    let cw = cr.right - cr.left;
+    let ch = cr.bottom - cr.top;
+    if cw <= 0 || ch <= 0 { return; }
+    let cls: Vec<u16> = "WRY_WEBVIEW".encode_utf16().chain(std::iter::once(0)).collect();
+    let child = unsafe { FindWindowExW(parent, std::ptr::null_mut(), cls.as_ptr(), std::ptr::null()) };
+    if child.is_null() { return; }
+    let mut pt: POINT = unsafe { std::mem::zeroed() };
+    if unsafe { ClientToScreen(parent, &mut pt) } == 0 { return; }
+    let mut wr: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetWindowRect(child, &mut wr) } == 0 { return; }
+    if wr.left == pt.x && wr.top == pt.y && wr.right - wr.left == cw && wr.bottom - wr.top == ch {
+        return;
+    }
+    unsafe {
+        SetWindowPos(child, std::ptr::null_mut(), pt.x, pt.y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+        SendMessageW(parent, WM_SIZE, SIZE_RESTORED as _, (((ch as usize) << 16) | (cw as usize)) as isize);
+    }
+}
+
+/// DWM 最大化动画期间提前读客户区会取到旧值，故延迟一帧再按真实客户区校正。
+#[cfg(target_os = "windows")]
+fn x8_sync_webview_bounds_later(app: &tauri::AppHandle, label: &str) {
+    let h = app.clone();
+    let l = label.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        if let Some(w) = h.get_webview_window(&l) { x8_sync_webview_bounds(&w); }
+    });
+}
+
 /// 功能窗按指定尺寸居中（逻辑 px → 物理 px，工作区夹紧），不最大化。
 /// 建窗与单据设计尺寸精调（/__x8_docfit__?w=&h= 伪导航）共用；on_navigation 拦截不刷新。
 fn x8_fit_doc_window(win: &tauri::WebviewWindow, dw: f64, dh: f64) {
@@ -5806,6 +5854,11 @@ fn x8_fit_doc_window(win: &tauri::WebviewWindow, dw: f64, dh: f64) {
         let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
     }
     let _ = win.show();
+    #[cfg(target_os = "windows")]
+    {
+        x8_sync_webview_bounds(win);
+        x8_sync_webview_bounds_later(win.app_handle(), win.label());
+    }
 }
 
 /// 2026-12-27 邦信「连续关闭再点下一个任务」提速：最后一个可见功能窗被用户点 ✕ 时
@@ -5831,9 +5884,10 @@ fn x8_fn_ztid_of(key: Option<&str>) -> String {
     key.unwrap_or("").split(':').next().unwrap_or("").trim().to_string()
 }
 
-/// X8 相关独立窗口专用图标（2027-01-01 老8）：X8 总入口 / 功能窗等独立窗口的
-/// 标题栏与任务栏显示「X8」图标，不再沿用邦信的「邦」图标。
-/// 图标由 icons/_gen_x8_icon.py 生成，编译期嵌入 icons/x8.png。
+/// X8 相关独立窗口专用图标（1.7.133 稳定版）：标题栏与 Alt+Tab 用 Tauri 官方
+/// WindowBuilder::icon 设置，任务栏 ICON_BIG 用系统 LoadImageW(LR_SHARED) + WM_SETICON 补一次。
+/// 1.7.130/1.7.131/1.7.134 实测：任何 SHGetPropertyStoreForWindow/IPropertyStore(AUMID) 调用
+/// 都会导致「打开一会整个邦信自动退出」，故彻底移除 COM/AUMID 与 GDI 底层调用，只保留最轻 Win32 调用。
 fn x8_icon_image() -> tauri::image::Image<'static> {
     static CACHE: std::sync::OnceLock<(u32, u32, Vec<u8>)> = std::sync::OnceLock::new();
     let (w, h, rgba) = CACHE.get_or_init(|| {
@@ -5845,54 +5899,44 @@ fn x8_icon_image() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba.clone(), *w, *h)
 }
 
-/// 给 X8 窗口同时挂上小图标（标题栏）与大图标（任务栏）。
-/// Tauri 的 set_icon 在 Windows 只写 ICON_SMALL；任务栏读 ICON_BIG，必须用 Win32 补一次。
+/// 运行时释放多尺寸 x8.ico 到用户数据目录，供 LoadImageW 读取（LR_SHARED 由系统缓存，无需 DestroyIcon）。
+#[cfg(target_os = "windows")]
+fn x8_icon_file_path() -> Option<std::path::PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let dir = bangxin_user_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let p = dir.join("x8-window.ico");
+            let bytes: &[u8] = include_bytes!("../icons/x8.ico");
+            let same = std::fs::metadata(&p)
+                .map(|m| m.len() as usize == bytes.len())
+                .unwrap_or(false);
+            if same || std::fs::write(&p, bytes).is_ok() { Some(p) } else { None }
+        })
+        .clone()
+}
+
 #[cfg(target_os = "windows")]
 fn apply_x8_window_icon(win: &tauri::WebviewWindow) {
-    use windows_sys::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, SendMessageW, ICONINFO, ICON_BIG, ICON_SMALL, WM_SETICON,
+        LoadImageW, SendMessageW, IMAGE_ICON, LR_LOADFROMFILE, LR_SHARED,
+        WM_SETICON, ICON_BIG, ICON_SMALL,
     };
     let Ok(hwnd) = win.hwnd() else { return };
-    let img = x8_icon_image();
-    let (w, h) = (img.width() as i32, img.height() as i32);
-    if w <= 0 || h <= 0 { return; }
-    let src = img.rgba();
+    let h = hwnd.0 as *mut core::ffi::c_void;
+    let Some(icon) = x8_icon_file_path() else { return };
+    let wide: Vec<u16> = icon.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        let dc = GetDC(std::ptr::null_mut());
-        if dc.is_null() { return; }
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = w;
-        bi.bmiHeader.biHeight = -h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        ReleaseDC(std::ptr::null_mut(), dc);
-        if hbm.is_null() || bits.is_null() { return; }
-        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
-        for i in (0..src.len()).step_by(4) {
-            let a = src[i + 3] as u32;
-            dst[i] = (src[i + 2] as u32 * a / 255) as u8;
-            dst[i + 1] = (src[i + 1] as u32 * a / 255) as u8;
-            dst[i + 2] = (src[i] as u32 * a / 255) as u8;
-            dst[i + 3] = a as u8;
-        }
-        let mask = CreateBitmap(w, h, 1, 1, std::ptr::null());
-        let mut ii: ICONINFO = std::mem::zeroed();
-        ii.fIcon = 1;
-        ii.hbmMask = mask;
-        ii.hbmColor = hbm;
-        let hicon = CreateIconIndirect(&ii);
-        let _ = DeleteObject(hbm);
-        if !mask.is_null() { let _ = DeleteObject(mask); }
+        let hicon = LoadImageW(
+            std::ptr::null_mut(),
+            wide.as_ptr(),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_LOADFROMFILE | LR_SHARED,
+        );
         if hicon.is_null() { return; }
-        let h = hwnd.0 as *mut core::ffi::c_void;
         SendMessageW(h, WM_SETICON, ICON_BIG as usize, hicon as isize);
         SendMessageW(h, WM_SETICON, ICON_SMALL as usize, hicon as isize);
     }
@@ -5901,68 +5945,35 @@ fn apply_x8_window_icon(win: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 fn apply_x8_window_icon(_win: &tauri::WebviewWindow) {}
 
-/// 2026-12-26 老8定：X8 按功能分窗，每个功能只能有一个窗口，不同功能可有不同窗口。
-/// win_key 为空时回退旧版 x8-erp 单例最大化窗（兼容旧前端/旧调用）。
-/// 同 key 已开窗口只聚焦、绝不导航；不同 key 各自独立 WebView2 data_directory 与短链会话。
-/// 2026-12-27 老8定：搭一搭新建向导（maximize=true）默认最大化；其余功能窗按
-/// win_w / win_h 给定尺寸居中（逻辑像素；缺省 doc_only 1000×700，其余 1280×820）。
-/// 同 key 已开窗口只聚焦；maximize=true 时若未最大化则补最大化，否则保留用户调过的状态。
-async fn x8_native_window(
+/// 功能级 WebView2 窗统一构造器：预热窗与正式窗共用同一 label / data_directory /
+/// 初始化脚本 / 导航拦截 / 隐藏复用元数据，确保「预热 → 点击」走的是同一个窗口实例。
+/// visible=false 用于后台预热，避免创建瞬间闪出白窗。
+async fn x8_build_fn_window(
     app: &tauri::AppHandle,
+    label: &str,
     full: String,
-    win_key: Option<String>,
-    title: Option<String>,
-    doc_only: Option<bool>,
+    key: &str,
+    win_title: String,
+    doc_only: bool,
     win_w: Option<f64>,
     win_h: Option<f64>,
-    maximize: Option<bool>,
-) -> Result<(), String> {
-    let key = win_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let (label, data_name, is_fn_win) = match key {
-        Some(k) => {
-            let h = x8_window_key(k);
-            (format!("x8-fn-{h}"), format!("x8-webview-{h}"), true)
-        }
-        None => ("x8-erp".to_string(), "x8-webview".to_string(), false),
-    };
-    if let Some(win) = app.get_webview_window(&label) {
-        if !is_fn_win {
-            let cur = win.url().map(|u| u.as_str().to_string()).unwrap_or_default();
-            if cur != full {
-                let parsed = full.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
-                let _ = win.navigate(parsed);
-            }
-            // 兼容旧版留下的全屏态：先退出全屏再最大化，保证标题栏/任务栏可见
-            let _ = win.set_fullscreen(false);
-            let _ = win.set_decorations(true);
-        } else if maximize.unwrap_or(false) {
-            // 向导窗：已开但未最大化时补最大化；已最大化则保留，不重签短链
-            if !win.is_maximized().unwrap_or(false) {
-                let _ = win.maximize();
-            }
-        } else if doc_only.unwrap_or(false) && win.is_maximized().unwrap_or(false) {
-            // 纯单据窗若被旧版/用户最大化，再次打开时取消最大化并居中（不导航、不刷新会话）
-            let _ = x8_fit_doc_window(&win, 1000.0, 700.0);
-        }
-        x8_bring_to_front(&win, !is_fn_win);
-        return Ok(());
-    }
+    visible: bool,
+) -> Result<tauri::WebviewWindow, String> {
     let parsed = full.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
     let closer = app.clone();
-    let closer_label = label.clone();
-    let is_doc = is_fn_win && doc_only.unwrap_or(false);
+    let closer_label = label.to_string();
     let (dw, dh) = match (win_w.filter(|v| v.is_finite() && (480.0..=4000.0).contains(v)),
                           win_h.filter(|v| v.is_finite() && (360.0..=3000.0).contains(v))) {
         (Some(w), Some(h)) => (w, h),
-        _ => if is_doc { (1000.0, 700.0) } else { (1280.0, 820.0) },
+        _ => if doc_only { (1000.0, 700.0) } else { (1280.0, 820.0) },
     };
-    let win_title = x8_win_title(title);
     let init_js = format!("{}\n{}", X8_LOGOUT_TO_CLOSE_JS, x8_loading_js(&win_title));
-    let mut builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(parsed))
+    let mut builder = tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(parsed))
         .title(win_title)
         .decorations(true)
         .inner_size(dw, dh)
         .min_inner_size(480.0, 360.0)
+        .visible(visible)
         .icon(x8_icon_image())
         .map_err(|e| format!("X8 窗口图标无效: {e}"))?
         .initialization_script(init_js)
@@ -5990,40 +6001,165 @@ async fn x8_native_window(
             }
             true
         });
-    let _ = &data_name;
     #[cfg(target_os = "windows")]
     {
+        let data_name = format!("x8-webview-{}", x8_window_key(key));
         builder = builder
             .additional_browser_args(X8_WEBVIEW_ARGS)
             .data_directory(bangxin_user_dir().join(data_name));
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = key;
     let w = builder
         .build()
         .map_err(|e| format!("新建 X8 窗口失败: {e}"))?;
     apply_x8_window_icon(&w);
-    if is_fn_win {
-        if let Ok(mut m) = x8_fn_meta().lock() {
-            m.insert(label.clone(), (x8_fn_ztid_of(key), x8_now_ms()));
-        }
-        let hide_app = app.clone();
-        let hide_label = label.clone();
-        w.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let others = hide_app.webview_windows().iter().any(|(l, other)| {
-                    l.starts_with("x8-fn-") && l != &hide_label && other.is_visible().unwrap_or(false)
-                });
-                if others {
-                    return; // 还有别的功能窗可见，正常销毁本窗
-                }
-                api.prevent_close();
-                if let Some(win) = hide_app.get_webview_window(&hide_label) {
-                    let _ = win.hide();
-                }
-            }
-        });
+    if let Ok(mut m) = x8_fn_meta().lock() {
+        m.insert(label.to_string(), (x8_fn_ztid_of(Some(key)), x8_now_ms()));
     }
+    let hide_app = app.clone();
+    let hide_label = label.to_string();
+    w.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            // close_all 已清空元数据：允许真销毁（含后台隐藏预热窗），杜绝跨账套残留壳
+            let managed = x8_fn_meta().lock().map(|m| m.contains_key(&hide_label)).unwrap_or(false);
+            if !managed { return; }
+            let others = hide_app.webview_windows().iter().any(|(l, other)| {
+                l.starts_with("x8-fn-") && l != &hide_label && other.is_visible().unwrap_or(false)
+            });
+            if others {
+                return; // 还有别的功能窗可见，正常销毁本窗
+            }
+            api.prevent_close();
+            if let Some(win) = hide_app.get_webview_window(&hide_label) {
+                let _ = win.hide();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let tauri::WindowEvent::Resized(_) = event {
+            x8_sync_webview_bounds_later(&hide_app, &hide_label);
+        }
+    });
+    Ok(w)
+}
+
+/// 2026-12-30：系统总入口 WebView2 壳预热（零凭据缓存、零预签短链）。
+/// 只加载 X8 公开登录壳 `${base}/`，提前热身 WebView2 进程、初始化脚本与控制台静态资源；
+/// 用户点「进入 X8」时仍实时向 X8 申请一次性 SSO 短链，由 x8_native_window 导航复用。
+async fn x8_prewarm_window(
+    app: &tauri::AppHandle,
+    base_url: &str,
+    key: &str,
+    title: Option<String>,
+) -> Result<(), String> {
+    if key.len() > 200 || !key.chars().all(|c| !c.is_control()) {
+        return Err("X8 预热功能键无效".into());
+    }
+    let label = format!("x8-fn-{}", x8_window_key(key));
+    if app.get_webview_window(&label).is_some() {
+        return Ok(());
+    }
+    let base = base_url.trim().trim_end_matches('/');
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Err("无效的 X8 地址".into());
+    }
+    // 绝不预载 /go/{code}/sso：无票据、无 logtoken、无登录会话
+    let full = format!("{base}/");
+    let wt = x8_win_title(title);
+    let w = x8_build_fn_window(app, &label, full, key, wt.clone(), false, None, None, false).await?;
+    let _ = w.set_title(&wt);
+    let _ = w.hide();
+    Ok(())
+}
+
+/// 2026-12-26 老8定：X8 按功能分窗，每个功能只能有一个窗口，不同功能可有不同窗口。
+/// win_key 为空时回退旧版 x8-erp 单例最大化窗（兼容旧前端/旧调用）。
+/// 同 key 已开窗口只聚焦、绝不导航；不同 key 各自独立 WebView2 data_directory 与短链会话。
+/// 2026-12-27 老8定：搭一搭新建向导（maximize=true）默认最大化；其余功能窗按
+/// win_w / win_h 给定尺寸居中（逻辑像素；缺省 doc_only 1000×700，其余 1280×820）。
+/// 同 key 已开窗口只聚焦；maximize=true 时若未最大化则补最大化，否则保留用户调过的状态。
+async fn x8_native_window(
+    app: &tauri::AppHandle,
+    full: String,
+    win_key: Option<String>,
+    title: Option<String>,
+    doc_only: Option<bool>,
+    win_w: Option<f64>,
+    win_h: Option<f64>,
+    maximize: Option<bool>,
+) -> Result<(), String> {
+    let key = win_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (label, data_name, is_fn_win) = match key {
+        Some(k) => {
+            let h = x8_window_key(k);
+            (format!("x8-fn-{h}"), format!("x8-webview-{h}"), true)
+        }
+        None => ("x8-erp".to_string(), "x8-webview".to_string(), false),
+    };
+    if let Some(win) = app.get_webview_window(&label) {
+        let cur = win.url().map(|u| u.as_str().to_string()).unwrap_or_default();
+        // 邦信「进入 X8 系统」总入口每次带新的一次性 SSO 短链 /go/{code}/sso。
+        // 旧窗若因 X8 内退出或会话过期停在登录页，必须重新导航走免登换票，
+        // 否则只聚焦会把操作员留在登录页；具体功能窗（__single）仍只聚焦不导航。
+        let system_sso = is_fn_win && !full.contains("__single")
+            && full.contains("/go/") && cur != full;
+        if !is_fn_win || system_sso {
+            if cur != full {
+                let parsed = full.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
+                let _ = win.navigate(parsed);
+            }
+            // 兼容旧版留下的全屏态：先退出全屏再最大化，保证标题栏/任务栏可见
+            let _ = win.set_fullscreen(false);
+            let _ = win.set_decorations(true);
+            if let Some(t) = title { let _ = win.set_title(&x8_win_title(Some(t))); }
+            // 后台预热壳首次展示时按系统总入口口径最大化（已最大化则保留用户状态）
+            if system_sso && maximize.unwrap_or(false) && !win.is_maximized().unwrap_or(false) {
+                let _ = win.maximize();
+            }
+        } else if maximize.unwrap_or(false) {
+            // 向导窗：已开但未最大化时补最大化；已最大化则保留，不重签短链
+            if !win.is_maximized().unwrap_or(false) {
+                let _ = win.maximize();
+            }
+        } else if doc_only.unwrap_or(false) && win.is_maximized().unwrap_or(false) {
+            // 纯单据窗若被旧版/用户最大化，再次打开时取消最大化并居中（不导航、不刷新会话）
+            let _ = x8_fit_doc_window(&win, 1000.0, 700.0);
+        }
+        x8_bring_to_front(&win, !is_fn_win);
+        return Ok(());
+    }
+    let _ = &data_name;
+    let is_doc = is_fn_win && doc_only.unwrap_or(false);
+    let (dw, dh) = match (win_w.filter(|v| v.is_finite() && (480.0..=4000.0).contains(v)),
+                          win_h.filter(|v| v.is_finite() && (360.0..=3000.0).contains(v))) {
+        (Some(w), Some(h)) => (w, h),
+        _ => if is_doc { (1000.0, 700.0) } else { (1280.0, 820.0) },
+    };
+    let w = if is_fn_win {
+        x8_build_fn_window(app, &label, full, key.unwrap_or(""), x8_win_title(title), is_doc, win_w, win_h, true).await?
+    } else {
+        let parsed = full.parse::<tauri::Url>().map_err(|e| format!("地址解析失败: {e}"))?;
+        let mut builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(parsed))
+            .title(x8_win_title(title))
+            .decorations(true)
+            .inner_size(dw, dh)
+            .min_inner_size(480.0, 360.0)
+            .icon(x8_icon_image())
+            .map_err(|e| format!("X8 窗口图标无效: {e}"))?
+            .initialization_script(format!("{}\n{}", X8_LOGOUT_TO_CLOSE_JS, x8_loading_js("X8 ERP")));
+        #[cfg(target_os = "windows")]
+        {
+            builder = builder
+                .additional_browser_args(X8_WEBVIEW_ARGS)
+                .data_directory(bangxin_user_dir().join("x8-webview"));
+        }
+        builder.build().map_err(|e| format!("新建 X8 窗口失败: {e}"))?
+    };
+    apply_x8_window_icon(&w);
     if maximize.unwrap_or(false) {
         let _ = w.maximize();
+        #[cfg(target_os = "windows")]
+        x8_sync_webview_bounds_later(&app, &label);
     } else {
         x8_fit_doc_window(&w, dw, dh);
     }
@@ -6051,6 +6187,7 @@ async fn x8_open(
     reuse_only: Option<bool>,
     switch_gncode: Option<String>,
     switch_docref: Option<String>,
+    prewarm: Option<bool>,
 ) -> Result<(), String> {
     if close_all.unwrap_or(false) {
         if let Ok(mut m) = x8_fn_meta().lock() { m.clear(); }
@@ -6060,6 +6197,12 @@ async fn x8_open(
             }
         }
         return Ok(());
+    }
+    // 只预热公开登录壳，绝不接收短链/凭据；点击「进入 X8」仍实时签一次性短链再导航
+    if prewarm.unwrap_or(false) {
+        let k = win_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .ok_or_else(|| "X8 预热缺少功能键".to_string())?;
+        return x8_prewarm_window(&app, &base_url, k, title).await;
     }
     let fn_label = win_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
         .map(|k| format!("x8-fn-{}", x8_window_key(k)));
@@ -8273,7 +8416,7 @@ fn pet_autoshow(app: &tauri::AppHandle) {
 // 只有「BangXin + 蓝色 i 图标 + 一段文本」，样式无法控制、也不能展示图片（老8 截图反馈「太丑」）。
 // 改为自绘通知卡片浮窗（notif-card，本地页 dist/notif-card.html）：
 //   · 与 fde-float 同架构：无边框 + 透明 + 置顶 + 不进任务栏 + 不抢焦点（独立 data_directory）
-//   · 内容：邦牌 + 条数 + 时间 + 头像首字（按名字配色）+ 会话名 + 发送人/正文（两行省略）
+//   · 内容：邦牌 + 条数 + 时间 + 发送人真实头像（取不到回落首字色块）+ 会话名 + 发送人/正文（两行省略）
 //           + 有图片时底部横幅大图（108 高）
 //   · 交互：点卡片唤起主窗 / 右上角 ✕ 关闭 / hover 暂停倒计时 / 8s 自动收起（最长 60s）
 //   · 建窗失败回退系统托盘气泡（保底不漏提醒）
@@ -8625,7 +8768,10 @@ fn notif_card_close_app(app: &tauri::AppHandle) {
 }
 
 /// 弹通知卡片（由 notify_unread / away_notice 在「人不在看」时调用）。
-/// title=会话名 / sender=发送人 / body=正文 / img=第一张图片绝对 URL（可空）/ count=未读数。
+/// title=会话名 / sender=发送人 / body=正文 / img=第一张图片绝对 URL（可空）
+/// count=未读数 / ava=发送人头像（data:image/jpeg 或绝对 http(s) URL，可空；空则卡片回落首字色块）。
+/// 2026-12-31 老8「这个提示可以使用具体人的头像」：卡片是独立 WebView（独立 data_directory，
+/// 无主窗登录 token、共享不到 blob:），所以由主窗按 memberAvaUrl 口径转好 data URL/绝对 URL 传进来。
 fn notif_card_show(
     app: &tauri::AppHandle,
     title: &str,
@@ -8633,6 +8779,8 @@ fn notif_card_show(
     body: &str,
     img: &str,
     count: i64,
+    ava: &str,
+    emoji_base: &str,
 ) {
     use std::sync::atomic::Ordering;
     let img = img.trim();
@@ -8643,6 +8791,8 @@ fn notif_card_show(
         "body": body,
         "img": img,
         "count": count.max(0),
+        "ava": ava.trim(),
+        "emojiBase": emoji_base.trim(),
     })
     .to_string();
     let gen = NOTIF_CARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -9569,6 +9719,10 @@ fn notify_unread(
     // 2026-12-24 通知卡片：发送人（与正文分开展示，加粗高亮）+ 第一张图片绝对 URL
     sender: Option<String>,
     img: Option<String>,
+    // 2026-12-31 通知卡片：发送人真实头像（data URL / 绝对 http(s) URL，可空）
+    ava: Option<String>,
+    // 2026-12-31 通知卡片：表情短码图源（主窗按当前通道传 location.origin + /app[-beta]/wxemoji/，可空）
+    emoji_base: Option<String>,
 ) -> Result<(), String> {
     // 2026-11-16：count = -1 表示「只提醒、不改未读数字」。
     // 场景：消息落在用户正开着的会话里，真实未读不涨；旧前端用 count=1 冒充，
@@ -9682,11 +9836,13 @@ fn notify_unread(
                             &b,
                             img.as_deref().unwrap_or(""),
                             cn,
+                            ava.as_deref().unwrap_or(""),
+                            emoji_base.as_deref().unwrap_or(""),
                         );
                     }
                     // mac/linux 无托盘气泡 API，靠 Dock 弹跳 / 任务栏闪烁；这里不重复处理
                     #[cfg(not(target_os = "windows"))]
-                    let _ = (&title, &body);
+                    let _ = (&title, &body, &ava, &emoji_base);
                 }
                 // 2026-10-23 老8「任务栏按钮不闪」：Critical = FLASHW_ALL|FLASHW_TIMER，
                 // **一直闪到窗口被激活为止**（微信式，旧 Informational 只闪几下就停）。
@@ -9738,6 +9894,8 @@ fn away_notice(
     body: Option<String>,
     sender: Option<String>,
     img: Option<String>,
+    ava: Option<String>,
+    emoji_base: Option<String>,
 ) {
     let away = match app.get_webview_window("main") {
         Some(w) => !w.is_focused().unwrap_or(true)
@@ -9779,6 +9937,8 @@ fn away_notice(
             &b,
             img.as_deref().unwrap_or(""),
             1,
+            ava.as_deref().unwrap_or(""),
+            emoji_base.as_deref().unwrap_or(""),
         );
     }
     if let Some(w) = app.get_webview_window("main") {
@@ -11697,10 +11857,22 @@ fn auth_write_atomic(to: &std::path::Path, blob: &str) -> Result<(), String> {
 /// 不靠 mtime 猜新旧：此前「空 token 的新文件」会压住另一环境的有效 token，
 /// 导致切到预览版每次都弹扫码页（2026-12-27 实机复现）。
 fn handoff_auth_before_switch() {
-    let (Some(cur), Some(other)) = (x8_auth_cur_path(), x8_auth_other_path()) else { return };
-    let Ok(blob) = std::fs::read_to_string(&cur) else { return };
-    if auth_token_of(&blob).is_empty() { return }
-    if auth_write_atomic(&other, &blob).is_err() { return }
+    let (Some(cur), Some(other)) = (x8_auth_cur_path(), x8_auth_other_path()) else {
+        crate::fe_update::log("[preview] auth 交接跳过：无法确定当前/目标 auth.json 路径");
+        return;
+    };
+    let Ok(blob) = std::fs::read_to_string(&cur) else {
+        crate::fe_update::log("[preview] auth 交接跳过：当前环境 auth.json 不可读");
+        return;
+    };
+    if auth_token_of(&blob).is_empty() {
+        crate::fe_update::log("[preview] auth 交接跳过：当前环境无有效 token（目标环境保留自身留底）");
+        return;
+    }
+    if auth_write_atomic(&other, &blob).is_err() {
+        crate::fe_update::log("[preview] auth 交接失败：写目标环境 auth.json 出错");
+        return;
+    }
     // 目标文件 mtime 严格新于旧环境，避免新进程 x8_auth_file 反向倒灌旧 token
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&other) {
@@ -12086,6 +12258,12 @@ fn spawn_self_with_env(mode: Option<&str>) -> Result<(), String> {
     }
     if let Some(m) = mode {
         cmd.arg("--env").arg(m);
+        // 2026-12-30：stage_forced() 把 X8_ENV 的优先级排在 --env 之前，
+        // 子进程若继承父进程的 X8_ENV=stage，会顶掉 --env prod → 切正式版无效/仍停预览。
+        // 显式覆写环境变量，确保参数与环境一致。
+        cmd.env("X8_ENV", m);
+    } else {
+        cmd.env("X8_ENV", "stage");
     }
     cmd.arg("--x8-restart");
     cmd.arg(format!("--x8-parent={}", std::process::id()));
@@ -12116,6 +12294,7 @@ fn x8_preview_status() -> Result<serde_json::Value, String> {
 ///   on=false → 删标记，强制 `--env prod` 重启回正式版
 #[tauri::command]
 async fn x8_preview_set(app: tauri::AppHandle, on: bool) -> Result<String, String> {
+    crate::fe_update::log(&format!("[preview] x8_preview_set on={on}（当前 is_stage={}）", server_config::is_stage()));
     server_config::set_preview_flag(on)?;
     handoff_auth_before_switch();
     spawn_self_with_env(if on { None } else { Some("prod") })?;
@@ -12374,7 +12553,55 @@ async fn x8_rebuild_ui(app: tauri::AppHandle) -> Result<String, String> {
 
 
 
+/// 计划任务 "BangXin AutoUpdate" 的新动作入口：`"<INSTDIR>\x8im.exe" --run-updater`。
+///
+/// 2026-12-29（360 查杀治理）：原动作是 `wscript.exe //B //Nologo updater-silent.vbs`，
+/// vbs 用 WScript.Shell.Run(..., 0) 隐藏拉起 updater-task.cmd。这组「未签名 exe +
+/// 隐藏窗口 VBS + 最高权限计划任务」被 360 杀毒按木马启发式查杀（1.7.124 实机：x8im.exe
+/// 与 updater-silent.vbs 两项同时被处理）。现改为由自身 GUI 子系统 exe 承载：GUI 子系统
+/// 不分配控制台 → 无黑窗（等价于原 vbs 的 window style 0），不再落任何脚本文件。
+///
+/// 约束：
+///   · 必须在 enforce_single_instance / Tauri 初始化之前执行并直接 exit（不建 GUI、
+///     不抢单实例锁、不加载 WebView2）；
+///   · 只跑 ProgramData 下安装期落盘的 updater-task.cmd（该目录仅管理员可写）；
+///   · 等待子进程退出以把退出码如实带回计划任务；updater-task.cmd 第一步的
+///     `taskkill /F /IM x8im.exe` 会连本进程一起杀掉，但 cmd.exe 是独立进程，不受影响，
+///     会继续解压/回调 post-update/重启 GUI。
+#[cfg(windows)]
+fn run_updater_launcher() -> i32 {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+    let script = std::path::Path::new(&base)
+        .join("BangXin")
+        .join("updater-task.cmd");
+    if !script.exists() {
+        return 1;
+    }
+    let child = Command::new("cmd.exe")
+        .arg("/c")
+        .arg(&script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    match child {
+        Ok(mut c) => c.wait().ok().and_then(|s| s.code()).unwrap_or(0),
+        Err(_) => 1,
+    }
+}
+
 fn main() {
+    // 2026-12-29：计划任务 --run-updater 分支——必须在一切 GUI/单实例逻辑之前分流。
+    #[cfg(windows)]
+    if std::env::args().skip(1).any(|a| a == "--run-updater") {
+        std::process::exit(run_updater_launcher());
+    }
+
     // 2026-12-24 预发环境（--env stage / X8_ENV=stage）：
     //   站点/前端/热更源 → https://stage.x8fde.com；
     //   Tauri 的应用数据目录整体改到独立根（com.x8fde.im-stage），WebView2 用户数据

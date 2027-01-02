@@ -835,3 +835,14 @@ pub fn spawn_scheduler(app: tauri::AppHandle) {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn spawn_scheduler(_app: tauri::AppHandle) {}
+
+/// Linux deb/rpm 后台安装线程回写状态与日志，供前端轮询 mac_upd_status 看到失败原因
+/// （2026-12-26：此前 deb/rpm 升级失败只落在 JoinHandle 里，前端完全无感）。
+#[cfg(target_os = "linux")]
+pub fn linux_report(stage: &str, err: &str) {
+    st_set(|s| {
+        s.stage = stage.to_string();
+        s.err = err.to_string();
+    });
+    mac_log(&format!("[linux-upd] {stage}: {err}"));
+}
